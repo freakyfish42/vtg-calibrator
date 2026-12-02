@@ -1,0 +1,7 @@
+# per-machine settings and per-TV data (service values, learned models, reports)
+vtgcal.json
+vtgcal-demo.json
+profiles/
+demo-profiles/
+__pycache__/
+*.pyc

@@ -1,0 +1,1283 @@
+#!/usr/bin/env python3
+"""VTG Calibrator - guided CRT calibration with an Extron VTG 400D and a ColorMunki Display.
+
+The laptop drives the VTG over RS-232 (Extron SIS) and reads the meter with
+ArgyllCMS spotread. You turn the knobs on the TV; this tells you which ones.
+
+Run:   python vtgcal.py            (menu)
+       python vtgcal.py --demo     (no hardware, simulated TV - to try the screens)
+"""
+import argparse
+import json
+import math
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+from datetime import datetime
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+DEMO = False
+
+# VTG pattern numbers (from the VTG 400D manual; check them with "Test connection")
+PAT_PLUGE = 9
+PAT_BARS = 13
+PAT_WINDOW = 16   # window, variable level - used for all measurements (avoids the CRT brightness limiter)
+
+# VTG colour channel values (R=4, G=2, B=1)
+CH = {"white": 7, "red": 4, "green": 2, "blue": 1, "cyan": 3, "magenta": 5, "yellow": 6}
+
+D65 = (0.3127, 0.3290)
+WHITE_POINTS = {"D65": D65, "D93": (0.2831, 0.2971)}
+WP = D65            # target white of the active profile
+REC709 = {"red": (0.640, 0.330), "green": (0.300, 0.600), "blue": (0.150, 0.060),
+          "cyan": (0.225, 0.329), "magenta": (0.321, 0.154), "yellow": (0.419, 0.505)}
+
+
+
+
+# ----------------------------------------------------------------- colour maths
+
+def xyz_to_xy(X, Y, Z):
+    s = X + Y + Z
+    return (X / s, Y / s) if s > 0 else D65
+
+
+def _rgb(X, Y, Z):
+    return (3.2404542 * X - 1.5371385 * Y - 0.4985314 * Z,
+            -0.9692660 * X + 1.8760108 * Y + 0.0415560 * Z,
+            0.0556434 * X - 0.2040259 * Y + 1.0572252 * Z)
+
+
+def xyz_to_rgb_balance(X, Y, Z):
+    """R/G/B of a grey relative to the target white (WP), as % of their average. Perfect grey = 100/100/100."""
+    rgb = _rgb(X, Y, Z)
+    ref = _rgb(*xyY_to_XYZ(WP[0], WP[1], max(Y, 1e-9)))
+    q = [c / t for c, t in zip(rgb, ref)]
+    avg = sum(q) / 3 or 1e-9
+    return tuple(100 * v / avg for v in q)
+
+
+def xyz_to_lab(X, Y, Z, Yw):
+    Xn, Yn, Zn = xyY_to_XYZ(WP[0], WP[1], Yw)
+
+    def f(t):
+        return t ** (1 / 3) if t > (6 / 29) ** 3 else t / (3 * (6 / 29) ** 2) + 4 / 29
+    fx, fy, fz = f(X / Xn), f(Y / Yn), f(Z / Zn)
+    return 116 * fy - 16, 500 * (fx - fy), 200 * (fy - fz)
+
+
+def xyY_to_XYZ(x, y, Y):
+    return (x * Y / y, Y, (1 - x - y) * Y / y)
+
+
+def de2000(lab1, lab2):
+    L1, a1, b1 = lab1
+    L2, a2, b2 = lab2
+    C1, C2 = math.hypot(a1, b1), math.hypot(a2, b2)
+    Cb = (C1 + C2) / 2
+    G = 0.5 * (1 - math.sqrt(Cb ** 7 / (Cb ** 7 + 25 ** 7)))
+    a1p, a2p = (1 + G) * a1, (1 + G) * a2
+    C1p, C2p = math.hypot(a1p, b1), math.hypot(a2p, b2)
+    h1p = math.degrees(math.atan2(b1, a1p)) % 360
+    h2p = math.degrees(math.atan2(b2, a2p)) % 360
+    dLp, dCp = L2 - L1, C2p - C1p
+    if C1p * C2p == 0:
+        dhp = 0.0
+    else:
+        dhp = h2p - h1p
+        if dhp > 180:
+            dhp -= 360
+        elif dhp < -180:
+            dhp += 360
+    dHp = 2 * math.sqrt(C1p * C2p) * math.sin(math.radians(dhp / 2))
+    Lbp, Cbp = (L1 + L2) / 2, (C1p + C2p) / 2
+    if C1p * C2p == 0:
+        hbp = h1p + h2p
+    elif abs(h1p - h2p) > 180:
+        hbp = (h1p + h2p + 360) / 2 if h1p + h2p < 360 else (h1p + h2p - 360) / 2
+    else:
+        hbp = (h1p + h2p) / 2
+    T = (1 - 0.17 * math.cos(math.radians(hbp - 30)) + 0.24 * math.cos(math.radians(2 * hbp))
+         + 0.32 * math.cos(math.radians(3 * hbp + 6)) - 0.20 * math.cos(math.radians(4 * hbp - 63)))
+    dtheta = 30 * math.exp(-(((hbp - 275) / 25) ** 2))
+    Rc = 2 * math.sqrt(Cbp ** 7 / (Cbp ** 7 + 25 ** 7))
+    Sl = 1 + 0.015 * (Lbp - 50) ** 2 / math.sqrt(20 + (Lbp - 50) ** 2)
+    Sc = 1 + 0.045 * Cbp
+    Sh = 1 + 0.015 * Cbp * T
+    Rt = -math.sin(math.radians(2 * dtheta)) * Rc
+    return math.sqrt((dLp / Sl) ** 2 + (dCp / Sc) ** 2 + (dHp / Sh) ** 2 + Rt * (dCp / Sc) * (dHp / Sh))
+
+
+def grey_de(XYZ, Yw):
+    """Colour error of a grey vs the target white at the same luminance (white-balance error only)."""
+    ref = xyY_to_XYZ(WP[0], WP[1], XYZ[1])
+    return de2000(xyz_to_lab(*ref, Yw), xyz_to_lab(*XYZ, Yw))
+
+
+def bar(pct, width=30):
+    """Text bar centred on 100%: each char = 1%."""
+    off = max(-width // 2, min(width // 2, round(pct - 100)))
+    mid = width // 2
+    cells = [" "] * (width + 1)
+    cells[mid] = "|"
+    lo, hi = sorted((mid, mid + off))
+    for i in range(lo, hi + 1):
+        if i != mid:
+            cells[i] = "#"
+    return "[" + "".join(cells) + "]"
+
+
+# ----------------------------------------------------------------- VTG over RS-232
+
+class VTGError(Exception):
+    pass
+
+
+SIS_ERRORS = {"E05": "VTG is powered off", "E07": "no such test pattern", "E08": "no such scan rate",
+              "E10": "invalid command", "E11": "invalid preset", "E13": "value out of range",
+              "E23": "checksum error"}
+
+
+class VTG:
+    def __init__(self, port):
+        import serial  # pip install pyserial
+        self.ser = serial.Serial(port, 9600, bytesize=8, parity="N", stopbits=1, timeout=1.5)
+        time.sleep(0.2)
+        self.ser.reset_input_buffer()
+
+    def cmd(self, text):
+        import serial
+        try:
+            return self._cmd(text)
+        except serial.SerialException as e:
+            raise VTGError(f"Serial port problem ({e}). Is the USB-serial adapter still plugged in?")
+
+    def _cmd(self, text):
+        self.ser.reset_input_buffer()
+        self.ser.write(text.encode("ascii"))
+        deadline = time.time() + 2.5
+        while time.time() < deadline:
+            line = self.ser.readline().decode("ascii", "replace").strip()
+            if not line:
+                continue
+            if re.fullmatch(r"E\d\d", line):
+                raise VTGError(f"VTG said {line} ({SIS_ERRORS.get(line, 'error')}) to command {text!r}")
+            return line
+        raise VTGError(f"No answer from the VTG to {text!r}. Check the COM port, cable, and that the VTG is on.")
+
+    def setup(self, sync="RGBS"):
+        """Settings that matter for measuring: no screensaver, no autosequence, no on-screen text, sync type."""
+        code = {"RGBHV": 1, "RGBS": 2, "RGSB": 3, "RSGSBS": 4}.get(sync.upper().replace("-", ""), 2)
+        for c in ("0*1#", "0*11#", "0*18#", f"{code}*13#"):
+            try:
+                self.cmd(c)
+            except VTGError as e:
+                print("  (warning)", e)
+
+    @staticmethod
+    def _number(reply):
+        nums = re.findall(r"\d+", reply)
+        if not nums:
+            raise VTGError(f"Unexpected answer from the VTG: {reply!r}")
+        return int(nums[-1])
+
+    def pattern_number(self):
+        return self._number(self.cmd("J"))
+
+    def goto_pattern(self, n):
+        cur = self.pattern_number()
+        for _ in range(60):
+            if cur == n:
+                return
+            reply = self.cmd("+J" if n > cur else "-J")
+            cur = self._number(reply)
+        raise VTGError(f"Could not step to pattern {n} (stuck on {cur}).")
+
+    def level(self, pct):
+        self.cmd(f"{int(pct)}*15#")
+
+    def channels(self, value):
+        self.cmd(f"{int(value)}*10#")
+
+    def show(self, pct, colour="white"):
+        self.goto_pattern(PAT_WINDOW)
+        self.channels(CH[colour])
+        self.level(pct)
+        time.sleep(0.6)  # let the CRT settle
+
+    def info(self):
+        out = {}
+        for name, c in (("summary", "I"), ("part number", "N"), ("firmware", "Q"),
+                        ("scan rate", "="), ("pattern", "J"), ("pattern count", "52#")):
+            try:
+                out[name] = self.cmd(c)
+            except VTGError as e:
+                out[name] = f"?? {e}"
+        return out
+
+
+# ----------------------------------------------------------------- meter via ArgyllCMS spotread
+
+class Meter:
+    def __init__(self, spotread, display_type):
+        self.exe, self.dtype = spotread, display_type
+        self.last_output = ""
+
+    def read(self):
+        cmd = [self.exe, "-O"]
+        if self.dtype:
+            cmd += ["-y", self.dtype]
+        try:
+            p = subprocess.run(cmd, capture_output=True, text=True, timeout=90, stdin=subprocess.DEVNULL)
+        except subprocess.TimeoutExpired:
+            raise RuntimeError("spotread took over 90 s. Is HCFR closed (only one program can use the meter)?")
+        except OSError as e:
+            raise RuntimeError(f"Could not run spotread ({self.exe}): {e}. Fix the path under Settings.")
+        self.last_output = p.stdout + p.stderr
+        m = re.search(r"XYZ:\s*([-\d.]+)\s+([-\d.]+)\s+([-\d.]+)", self.last_output)
+        if not m:
+            raise RuntimeError("No reading from spotread. Its output was:\n" + self.last_output)
+        return tuple(max(0.0, float(v)) for v in m.groups())
+
+
+# ----------------------------------------------------------------- demo mode (no hardware)
+
+class FakeTV:
+    """A slightly mis-adjusted CRT for --demo. Its service 'knobs' respond like a real set would."""
+    def __init__(self):
+        self.pct, self.colour = 100, "white"
+        self.knobs = {k: 0 for k in ("rc", "gc", "bc", "rd", "gd", "bd", "c")}
+
+    def light(self):
+        import random
+        prim = {"r": (0.635, 0.340), "g": (0.305, 0.595), "b": (0.155, 0.070)}
+        Ywhite = {"r": 21.3, "g": 71.5, "b": 7.2}
+        gain = {"r": 0.95 * (1 + 0.012 * self.knobs["rd"]), "g": 1.0 * (1 + 0.012 * self.knobs["gd"]),
+                "b": 1.07 * (1 + 0.012 * self.knobs["bd"])}
+        cut = {"r": 0.012 + 0.003 * self.knobs["rc"], "g": 0.0 + 0.003 * self.knobs["gc"],
+               "b": -0.010 + 0.003 * self.knobs["bc"]}
+        contrast = 0.85 * (1 + 0.03 * self.knobs["c"])
+        X = Y = Z = 0.0
+        for k, bit in (("r", 4), ("g", 2), ("b", 1)):
+            if not CH[self.colour] & bit:
+                continue
+            v = max(0.0, self.pct / 100 + cut[k])
+            y = contrast * Ywhite[k] * gain[k] * v ** 2.5 * (1 + random.uniform(-0.003, 0.003))
+            px, py = prim[k]
+            X += px * y / py
+            Y += y
+            Z += (1 - px - py) * y / py
+        return (X + 0.02, Y + 0.02, Z + 0.025)
+
+
+class FakeVTG:
+    def __init__(self, tv):
+        self.tv, self.pat = tv, PAT_WINDOW
+
+    def setup(self, sync="RGBS"):
+        pass
+
+    def goto_pattern(self, n):
+        self.pat = n
+
+    def show(self, pct, colour="white"):
+        self.tv.pct, self.tv.colour = pct, colour
+
+    def channels(self, value):
+        pass
+
+    def info(self):
+        return {"summary": "DEMO", "part number": "60-564-02", "scan rate": "Rte 1*7", "pattern": "16"}
+
+
+class FakeMeter:
+    def __init__(self, tv):
+        self.tv = tv
+
+    def read(self):
+        time.sleep(0.3)
+        return self.tv.light()
+
+
+# ----------------------------------------------------------------- screens
+
+INPUT_CLOSED = False
+
+
+def ask(prompt):
+    global INPUT_CLOSED
+    try:
+        return input(prompt)
+    except EOFError:
+        INPUT_CLOSED = True
+        return ""
+
+
+def wait_enter(msg="Press Enter to continue..."):
+    ask(msg)
+
+
+def screen_test(vtg, meter, cfg):
+    print("\n== Test connection ==")
+    for k, v in vtg.info().items():
+        print(f"  VTG {k:14s}: {v}")
+    print("\n  Stepping to the variable window pattern (16) at 100% white...")
+    vtg.setup(cfg["sync"])
+    vtg.show(100)
+    print("  The TV should now show a white box in the middle of a black screen.")
+    print("\n  Reading the meter (put it on the white box)...")
+    XYZ = meter.read()
+    x, y = xyz_to_xy(*XYZ)
+    print(f"  OK: Y = {XYZ[1]:.2f} cd/m2   x = {x:.4f}  y = {y:.4f}")
+    print("\n  If the TV shows something other than a white box, tell Claude what it shows.")
+
+
+def screen_black(vtg, meter, cfg):
+    print("\n== Step 1: Black level (Brightness) ==")
+    vtg.goto_pattern(PAT_PLUGE)
+    vtg.channels(CH["white"])     # a report stopped half-way can leave e.g. red-only output on
+    print("""  The TV shows PLUGE: three thin bars on black (-2%, +2%, +4%).
+  Turn the room lights off. Then on the TV:
+   1. Raise Brightness until all three bars are visible.
+   2. Lower it until the left (-2%) bar disappears into the black,
+      but the +2% bar is still just visible.
+  If the -2% bar never disappears, try the other 480i rate on the VTG
+  ("NTSC 0 IRE (JPN)" vs "NTSC") and use the one where black is truly black.""")
+    wait_enter()
+
+
+# ----------------------------------------------------------------- adjustment engine
+#
+# How suggestions are made:
+#  * The error is measured as R/G and B/G at a dark and a bright grey: 4 numbers.
+#  * Each control the set has (any of R/G/B cutoff and R/G/B drive - the profile says
+#    which, e.g. B&O: BLACK OFFSET R and G + R-DR and B-DR) has a column in a 4xN
+#    "response matrix": how many % one step moves each of the 4 numbers.
+#  * It starts as a physics-based guess (a cutoff/offset step moves the dark grey
+#    hi/lo times more than the bright one; a drive step moves both equally) and is
+#    corrected after EVERY change you make: an exact least-squares fit once enough
+#    different changes have been made, a Broyden update before that. So suggestions
+#    become exact step counts for each set. The learned matrix is saved per profile.
+#  * All controls are solved together, so one round fixes dark and bright at once.
+#  * Changes smaller than the meter's noise or than one step are not suggested.
+
+ALL_KEYS = ("rc", "gc", "bc", "rd", "gd", "bd")
+DEFAULT_NAMES = {"rc": "Red cutoff", "gc": "Green cutoff", "bc": "Blue cutoff",
+                 "rd": "Red drive", "gd": "Green drive", "bd": "Blue drive", "c": "Contrast"}
+
+
+def nm(cfg, k):
+    return cfg.get("names", {}).get(k) or DEFAULT_NAMES[k]
+
+
+def parse_changes(text, current):
+    """'rc 35 bd+2 rd=-3' -> new absolute values. Signed numbers are relative, '=' forces absolute."""
+    new = dict(current)
+    for key, eq, num in re.findall(r"\b(rc|gc|bc|rd|gd|bd|c)\s*(=)?\s*([+-]?\d+)", text.lower()):
+        v = int(num)
+        if num[0] in "+-" and not eq:
+            v = (new.get(key) or 0) + v
+        new[key] = v
+    return new
+
+
+def lin_solve(A, b):
+    """Gaussian elimination with partial pivoting; returns None if singular."""
+    n = len(A)
+    M = [list(map(float, A[i])) + [float(b[i])] for i in range(n)]
+    for c in range(n):
+        p = max(range(c, n), key=lambda r: abs(M[r][c]))
+        if abs(M[p][c]) < 1e-12:
+            return None
+        M[c], M[p] = M[p], M[c]
+        for r in range(n):
+            if r != c:
+                f = M[r][c] / M[c][c]
+                M[r] = [x - f * y for x, y in zip(M[r], M[c])]
+    return [M[i][n] / M[i][i] for i in range(n)]
+
+
+def prior_column(key, a):
+    """Effect of +1 step on [R/G dark, B/G dark, R/G bright, B/G bright] in %. a = lo/hi."""
+    ch, kind = key[0], key[1]
+    lvl = (1.0, a) if kind == "c" else (1.0, 1.0)
+    v = {"r": (1, 0), "g": (-1, -1), "b": (0, 1)}[ch]
+    return [v[0] * lvl[0], v[1] * lvl[0], v[0] * lvl[1], v[1] * lvl[1]]
+
+
+def parse_limits(cfg):
+    out = {}
+    for key, lo_, hi_ in re.findall(r"(rc|gc|bc|rd|gd|bd|c)\s*[:=]\s*(-?\d+)\s*-\s*(-?\d+)", str(cfg.get("limits", ""))):
+        out[key] = (int(lo_), int(hi_))
+    return out
+
+
+def plan_steps(J, e, keys, vals, limits, scale):
+    """Least-squares steps; a control that would pass its limit is parked at the limit and the rest re-solved."""
+    fixed = {}
+    for _ in range(len(keys) + 1):
+        free = [k for k in keys if k not in fixed]
+        e2 = [e[i] + sum(J[i][keys.index(k)] * s for k, s in fixed.items()) for i in range(4)]
+        sub = [[J[i][keys.index(k)] for k in free] for i in range(4)]
+        u = dict(zip(free, least_squares_step(sub, e2))) if free else {}
+        u = {k: v * scale.get(k, 1.0) for k, v in u.items()}
+        over = [k for k, v in u.items() if k in limits and not limits[k][0] <= vals[k] + round(v) <= limits[k][1]]
+        if not over:
+            u.update(fixed)
+            return [u.get(k, 0.0) for k in keys], sorted(fixed)
+        for k in over:
+            lo_, hi_ = limits[k]
+            fixed[k] = max(lo_, min(hi_, vals[k] + round(u[k]))) - vals[k]
+    return [fixed.get(k, 0.0) for k in keys], sorted(fixed)
+
+
+def least_squares_step(J, e, reg=1e-3):
+    """u minimising |e + J u|^2 + reg*|u|^2 (J is 4 x n)."""
+    n = len(J[0])
+    JtJ = [[sum(J[k][i] * J[k][j] for k in range(4)) for j in range(n)] for i in range(n)]
+    tr = sum(JtJ[i][i] for i in range(n)) / n or 1.0
+    for i in range(n):
+        JtJ[i][i] += reg * tr
+    rhs = [-sum(J[k][i] * e[k] for k in range(4)) for i in range(n)]
+    return lin_solve(JtJ, rhs) or [0.0] * n
+
+
+def fit_J(history, keys, J):
+    """Exact least-squares J from recent changes once they span all controls; else Broyden on J."""
+    h = history[-10:]
+    n = len(keys)
+    U = [[du.get(k, 0) for k in keys] for du, _ in h]
+    UtU = [[sum(u[i] * u[j] for u in U) for j in range(n)] for i in range(n)]
+    newJ = []
+    if len(h) >= n:
+        for row in range(4):
+            sol = lin_solve(UtU, [sum(u[i] * de[row] for u, (_, de) in zip(U, h)) for i in range(n)])
+            if sol is None:
+                break
+            newJ.append(sol)
+        else:
+            # sanity: each control must still move its own colour in the expected direction
+            if all(abs(c) < 50 for r in newJ for c in r):
+                return newJ, True
+    du, de = h[-1]
+    u = [du.get(k, 0) for k in keys]
+    nn = sum(x * x for x in u)
+    if nn == 0:
+        return J, False
+    r = [de[i] - sum(J[i][j] * u[j] for j in range(n)) for i in range(4)]
+    return [[J[i][j] + r[i] * u[j] / nn for j in range(n)] for i in range(4)], False
+
+
+def measure_balance(vtg, meter, pct, repeats=1):
+    rs, bs, ys = [], [], []
+    for _ in range(repeats):
+        vtg.show(pct)
+        XYZ = meter.read()
+        r, g, b = xyz_to_rgb_balance(*XYZ)
+        if XYZ[1] <= 0.01 or g <= 0:
+            raise RuntimeError(f"The {pct}% grey reads as black (Y {XYZ[1]:.3f}). Is the meter on the white box?")
+        rs.append(100 * r / g - 100)
+        bs.append(100 * b / g - 100)
+        ys.append(XYZ[1])
+    return sum(rs) / len(rs), sum(bs) / len(bs), sum(ys) / len(ys), rs, bs
+
+
+def ask_values(cfg, keys):
+    vals = cfg.setdefault("values", {})
+    missing = [k for k in keys if vals.get(k) is None]
+    if not missing:
+        return
+    print("\n  Type the CURRENT values shown in the TV menu (they are saved as a backup).")
+    for k in missing:
+        while True:
+            v = ask(f"    {nm(cfg, k)}: ").strip()
+            if re.fullmatch(r"-?\d+", v):
+                vals[k] = int(v)
+                break
+            print("    (a whole number please)")
+    orig = cfg.setdefault("original_values", {})
+    for k in keys:
+        orig.setdefault(k, vals[k])
+    orig.setdefault("saved", datetime.now().strftime("%Y-%m-%d %H:%M"))
+    save_config(cfg)
+
+
+def apply_demo(cfg, old, new):
+    tv = cfg.get("_demo_tv")
+    if tv:
+        for k in new:
+            if k in old and new[k] != old[k]:
+                tv.knobs[k] += new[k] - old[k]
+
+
+def screen_white(vtg, meter, cfg):
+    print("\n== Step 2: Peak white (Contrast) ==")
+    target = cfg["white_target"]
+    print(f"""  Target {target} cd/m2 (change under Settings). Stop earlier if the white box
+  blooms (grows/bends) or the picture size 'breathes' - that is the CRT's limit.""")
+    ask_values(cfg, ["c"])
+    vals = cfg["values"]
+    prev = None
+    while True:
+        vtg.show(100)
+        Y = meter.read()[1]
+        print(f"\n  White: {Y:6.1f} cd/m2   (target {target})")
+        if prev is not None and vals["c"] != prev[1] and abs(Y - prev[0]) > 0.3:
+            k = (Y - prev[0]) / (vals["c"] - prev[1])
+            if k > 0:
+                cfg["contrast_k"] = k if not cfg.get("contrast_k") else 0.5 * cfg["contrast_k"] + 0.5 * k
+                save_config(cfg)
+        k = cfg.get("contrast_k")
+        err = target - Y
+        if abs(err) <= max(2.0, 0.02 * target):
+            print("  On target. (q = done, Enter = measure again)")
+            suggestion = vals["c"]
+        else:
+            steps = round(err / k) if k else (2 if err > 0 else -2)
+            steps = steps or (1 if err > 0 else -1)
+            lim = parse_limits(cfg).get("c")
+            suggestion = max(lim[0], min(lim[1], vals["c"] + steps)) if lim else vals["c"] + steps
+            steps = suggestion - vals["c"]
+            if steps == 0:
+                print(f"  Contrast is at its limit {lim} - the target can't be reached on this set.")
+            how = f"(learned: {k:.1f} cd/m2 per step)" if k else "(first guess - it learns from this change)"
+            print(f"  Suggest: Contrast {vals['c']} -> {suggestion} ({steps:+d})  {how}")
+        while True:
+            a = ask("  Enter = I set the suggestion | type the value you set (42, or +2 / -1) | q = done: ").strip().lower()
+            if a.startswith("c"):
+                a = a[1:].strip().lstrip("=").strip()
+            if a in ("", "q") or re.fullmatch(r"[+-]?\d+", a):
+                break
+            print("  (a number, +/- steps, Enter or q please)")
+        if a == "q":
+            break
+        if a == "":
+            new = dict(vals, c=suggestion)
+        elif a[0] in "+-":
+            new = dict(vals, c=vals["c"] + int(a))
+        else:
+            new = dict(vals, c=int(a))
+        apply_demo(cfg, vals, new)
+        prev = (Y, vals["c"])
+        vals.update(new)
+        save_config(cfg)
+
+
+def check_levels(cfg):
+    lo, hi = cfg["low_level"], cfg["high_level"]
+    if not 0 < lo < hi <= 100:
+        raise RuntimeError(f"low_level ({lo}) must be below high_level ({hi}), both 1-100. Fix under Settings.")
+    return lo, hi
+
+
+def screen_balance(vtg, meter, cfg):
+    lo, hi = check_levels(cfg)
+    keys = adjust_keys(cfg)
+    a = lo / hi
+    print("\n== Step 3: White balance (service menu) ==")
+    print(f"""  Measures a dark ({lo}%) and a bright ({hi}%) grey, then tells you exactly which
+  service values to set. You adjust: {', '.join(nm(cfg, k) for k in keys)}.
+  The first suggestions are educated guesses; after each change the tool learns how
+  this set responds, and usually lands within tolerance in 3-5 rounds.""")
+    if not keys:
+        print("  No controls set for this profile (Settings -> adjust).")
+        return
+    ask_values(cfg, keys)
+    vals = cfg["values"]
+    if cfg.get("J_keys") != keys:                       # controls changed: start learning again
+        cfg["J"] = [[prior_column(k, a)[i] for k in keys] for i in range(4)]
+        cfg["J_keys"], cfg["history"], cfg["J_exact"] = keys, [], False
+    J = cfg["J"]
+
+    print("\n  Measuring meter noise (3 readings of the dark grey)...")
+    _, _, _, rs, bs = measure_balance(vtg, meter, lo, repeats=3)
+    noise = max(max(rs) - min(rs), max(bs) - min(bs)) / 2
+    reps = 1 if 2 * noise <= cfg["tolerance"] else 3      # noisy meter/dark grey: average 3 readings
+    tol = max(cfg["tolerance"], 2 * noise / math.sqrt(reps))
+    print(f"  Noise +-{noise:.2f}%  ->  working tolerance +-{tol:.1f}%"
+          + ("  (averaging 3 readings per grey)" if reps > 1 else ""))
+
+    last = None
+    rnd = 0
+    while True:
+        rnd += 1
+        rl, bl, yl, _, _ = measure_balance(vtg, meter, lo, reps)
+        rh, bh, yh, _, _ = measure_balance(vtg, meter, hi, reps)
+        e = [rl, bl, rh, bh]
+
+        if last:
+            pe, pvals = last
+            du = {k: vals[k] - pvals[k] for k in keys if vals[k] != pvals[k]}
+            if du:
+                de = [e[i] - pe[i] for i in range(4)]
+                pred = [sum(J[i][j] * du.get(k, 0) for j, k in enumerate(keys)) for i in range(4)]
+                print("  Predicted change  dark R {:+.1f} B {:+.1f}  bright R {:+.1f} B {:+.1f}".format(*pred))
+                print("  Measured change   dark R {:+.1f} B {:+.1f}  bright R {:+.1f} B {:+.1f}".format(*de))
+                cfg["history"].append([du, de])
+                J, exact = fit_J(cfg["history"], keys, J)
+                cfg["J"], cfg["J_exact"] = J, cfg.get("J_exact") or exact
+                save_config(cfg)
+
+        print(f"\n  Round {rnd}")
+        print(f"   {lo}% grey (Y {yl:.2f})              {hi}% grey (Y {yh:.2f})")
+        for name, e1, e2 in (("R", rl, rh), ("B", bl, bh)):
+            print(f"   {name} {100 + e1:6.1f}% {'ok' if abs(e1) <= tol else '  '} {bar(100 + e1, 16)}"
+                  f"   {name} {100 + e2:6.1f}% {'ok' if abs(e2) <= tol else '  '} {bar(100 + e2, 16)}")
+
+        if all(abs(v) <= tol for v in e):
+            print("\n  DONE - both greys are within tolerance. Run the Full report to check all levels.")
+            break
+
+        moved = {k for du, _ in cfg["history"] for k in du}
+        limits = parse_limits(cfg)
+        damp = 1.0 if cfg.get("J_exact") else 0.7
+        scale = {k: damp * (0.5 if k not in moved and k[1] == "c" else 1.0) for k in keys}
+        if not cfg["history"] and any(k[1] == "d" for k in keys):
+            # nothing known about this set yet: move only the drives, on the bright grey, so they are measured cleanly
+            dk = [k for k in keys if k[1] == "d"]
+            Jb = [[J[i][keys.index(k)] for k in dk] for i in (2, 3)] + [[0.0] * len(dk)] * 2
+            ub, parked = plan_steps(Jb, e[2:] + [0, 0], dk, vals, limits, scale)
+            u = [ub[dk.index(k)] if k in dk else 0.0 for k in keys]
+        else:
+            u, parked = plan_steps(J, e, keys, vals, limits, scale)
+        for k in parked:
+            print(f"  ({nm(cfg, k)} is at its limit {limits[k]} - the other controls make up for it)")
+        steps = [round(x) for x in u]
+        if not cfg.get("J_exact"):
+            # still guessing how this set responds: never jump more than 4 steps at once
+            steps = [max(-4, min(4, x)) for x in steps]
+        if not any(steps):
+            for j in sorted(range(len(keys)), key=lambda j: -abs(u[j])):
+                s1 = 1 if u[j] > 0 else -1
+                lim = limits.get(keys[j])
+                if not lim or lim[0] <= vals[keys[j]] + s1 <= lim[1]:
+                    steps[j] = s1
+                    break
+            if not any(steps):
+                print("\n  All useful controls are at their limits - this is as close as the set can get.")
+                break
+        pred = [e[i] + sum(J[i][j] * steps[j] for j in range(len(keys))) for i in range(4)]
+        if cfg.get("J_exact") and max(map(abs, pred)) >= max(map(abs, e)) - 0.2:
+            print("\n  DONE - as close as one step of these controls allows. Run the Full report.")
+            break
+
+        conf = "learned from this set" if cfg.get("J_exact") else "first guesses - will sharpen"
+        print(f"\n  SET THESE ({conf}):")
+        new = dict(vals)
+        for k, s in zip(keys, steps):
+            if s:
+                new[k] = vals[k] + s
+                warn = "   <- below 0: if the menu stops at 0, set 0 and type what you set" \
+                    if new[k] < 0 <= vals[k] and k not in limits else ""
+                print(f"    {nm(cfg, k):18s} {vals[k]:4d} -> {new[k]:4d}  ({s:+d}){warn}")
+        print("    expected after:  dark R {:.1f}% B {:.1f}%   bright R {:.1f}% B {:.1f}%".format(*[100 + p for p in pred]))
+        codes = " ".join(f"{k}={nm(cfg, k)}" for k in keys)
+        aa = ask(f"\n  Enter = I set exactly these | type what you set, e.g. '{keys[0]} 35 {keys[-1]}+1' ({codes})"
+                 "\n  | r = re-measure without changes | o = show original values | q = stop: ").strip().lower()
+        if aa == "q":
+            break
+        if aa == "o":
+            orig = cfg.get("original_values", {})
+            print("  Original values (" + str(orig.get("saved", "?")) + "): "
+                  + ", ".join(f"{nm(cfg, k)} {orig[k]}" for k in keys if k in orig))
+            aa = ask("  Enter = set the suggestion anyway, r = re-measure: ").strip().lower()
+        if aa == "r":
+            new = dict(vals)
+        elif aa:
+            new = parse_changes(aa, vals)
+            bad = [k for k in new if k not in keys and new[k] != vals.get(k)]
+            if bad:
+                print(f"  ({', '.join(bad)} is not one of this profile's controls - ignored. Add it under Settings -> adjust.)")
+                for k in bad:
+                    if k in vals:
+                        new[k] = vals[k]
+                    else:
+                        del new[k]
+            if new == vals:
+                print("  (nothing recognised - nothing changed; measuring again)")
+        apply_demo(cfg, vals, new)
+        last = (e, dict(vals))
+        vals.update(new)
+        save_config(cfg)
+    print("  Current values: " + ", ".join(f"{nm(cfg, k)} {vals[k]}" for k in keys))
+    print("  Tip: drive changes alter brightness slightly - re-check Step 1 and Step 2 afterwards.")
+
+
+def screen_report(vtg, meter, cfg):
+    gamma = cfg["gamma"]
+    print("\n== Full measurement and report ==")
+    rows = []
+    steps = [100, 0, 10, 20, 30, 40, 50, 60, 70, 80, 90]
+    data = {}
+    for pct in steps:
+        print(f"  measuring {pct:3d}% grey...", end="", flush=True)
+        vtg.show(pct)
+        data[pct] = meter.read()
+        print(f" Y {data[pct][1]:.2f}")
+    Yw, Yb = data[100][1], data[0][1]
+    if Yw <= 0.1:
+        raise RuntimeError(f"White reads {Yw:.2f} cd/m2 - is the meter on the screen and the TV showing the white box?")
+    lines = [f"VTG Calibrator report  {datetime.now():%Y-%m-%d %H:%M}",
+             f"White {Yw:.1f} cd/m2   Black {Yb:.3f} cd/m2   Contrast {Yw / max(Yb, 1e-3):.0f}:1   Target gamma {gamma}",
+             "", " Level     Y cd/m2   gamma   R%     G%     B%     dE2000   x       y"]
+    errors = []
+    for pct in sorted(data):
+        XYZ = data[pct]
+        x, y = xyz_to_xy(*XYZ)
+        r, g, b = xyz_to_rgb_balance(*XYZ)
+        de = grey_de(XYZ, Yw)
+        gam = math.log(max(XYZ[1], 1e-6) / Yw) / math.log(pct / 100) if 0 < pct < 100 else float("nan")
+        if pct >= 10:
+            errors.append(de)
+        rows.append((pct, XYZ[1], gam, r, g, b, de, x, y))
+        gs = f"{gam:5.2f}" if not math.isnan(gam) else "  -  "
+        lines.append(f" {pct:3d}%  {XYZ[1]:10.3f}   {gs}   {r:5.1f}  {g:5.1f}  {b:5.1f}   {de:6.2f}   {x:.4f}  {y:.4f}")
+    lines.append(f"\nGreyscale dE2000 (10-100%): average {sum(errors) / len(errors):.2f}, worst {max(errors):.2f}"
+                 "   (under 3 is invisible, under 1 is excellent)")
+
+    # ---- what to do next
+    tips = []
+    worst = max((r for r in rows if isinstance(r[0], int) and r[0] >= 10), key=lambda r: r[6])
+    if worst[6] > 3:
+        part = "dark greys -> cutoff" if worst[0] <= 30 else "bright greys -> drive" if worst[0] >= 70 else "mid greys"
+        tips.append(f"Grey tint is visible (worst dE {worst[6]:.1f} at {worst[0]}%, {part}). Run Step 3 (White balance).")
+        if 40 <= worst[0] <= 60:
+            lo_ok = all(r[6] < 2 for r in rows if isinstance(r[0], int) and r[0] in (20, 30, 80, 90))
+            if lo_ok:
+                tips.append("Ends are fine but the middle is off: that is the tube's own tracking. Try Settings "
+                            "low_level 40 / high_level 70 and run Step 3 again for a better compromise.")
+    shadow = [r[2] for r in rows if isinstance(r[0], int) and 10 <= r[0] <= 30]
+    if shadow:
+        sg = sum(shadow) / len(shadow)
+        if sg > gamma + 0.15:
+            tips.append(f"Shadows are darker than target (gamma {sg:.2f} at 10-30%). Brightness +1, then check PLUGE "
+                        "(Step 1) - if the -2% bar becomes visible, go back: correct black matters more.")
+        elif sg < gamma - 0.15:
+            tips.append(f"Shadows are lighter than target (gamma {sg:.2f} at 10-30%). Brightness -1, then check that "
+                        "the +2% PLUGE bar is still visible.")
+    if abs(Yw - cfg["white_target"]) > 0.05 * cfg["white_target"]:
+        tips.append(f"White is {Yw:.0f} cd/m2, target {cfg['white_target']:.0f}. Run Step 2 (Contrast).")
+    lines += ["", "WHAT TO DO NEXT:"] + ["  - " + t for t in tips] if tips else ["", "WHAT TO DO NEXT: nothing - this is well calibrated."]
+
+    lines += ["", " Colour     Y cd/m2   x       y       Rec.709 x/y      distance"]
+    for colour in ("red", "green", "blue", "cyan", "magenta", "yellow"):
+        vtg.show(100, colour)
+        XYZ = meter.read()
+        x, y = xyz_to_xy(*XYZ)
+        tx, ty = REC709[colour]
+        lines.append(f" {colour:8s} {XYZ[1]:9.2f}   {x:.4f}  {y:.4f}  {tx:.3f}/{ty:.3f}     {math.hypot(x - tx, y - ty):.4f}")
+        rows.append((colour, XYZ[1], "", "", "", "", "", x, y))
+    lines.append("\n(Primary colours depend on the CRT phosphors and can't be adjusted - they are for information.)")
+    vtg.show(100)
+
+    shadow_all = [r[2] for r in rows if isinstance(r[0], int) and 10 <= r[0] <= 90]
+    summary = {"date": datetime.now().strftime("%Y-%m-%d %H:%M"), "white": round(Yw, 2), "black": round(Yb, 4),
+               "avg_de": round(sum(errors) / len(errors), 2), "worst_de": round(max(errors), 2),
+               "gamma": round(sum(shadow_all) / len(shadow_all), 3)}
+    history = cfg.setdefault("reports", [])
+    if history and history[-1].get("white"):
+        prev = history[-1]
+        lines += ["", f"SINCE LAST REPORT ({prev['date']}):",
+                  f"  white {prev['white']:.1f} -> {Yw:.1f} cd/m2 ({100 * (Yw / prev['white'] - 1):+.0f}%)",
+                  f"  black {prev['black']:.3f} -> {Yb:.3f} cd/m2",
+                  f"  greyscale dE avg {prev['avg_de']:.2f} -> {summary['avg_de']:.2f}, worst {prev['worst_de']:.2f} -> {summary['worst_de']:.2f}",
+                  f"  gamma {prev['gamma']:.2f} -> {summary['gamma']:.2f}"]
+        if len(history) >= 2 and Yw < 0.85 * history[0]["white"]:
+            lines.append(f"  Peak white is {100 * (1 - Yw / history[0]['white']):.0f}% below the first report "
+                         f"({history[0]['date']}) - normal tube ageing if contrast is unchanged.")
+    history.append(summary)
+    save_config(cfg)
+
+    lines.insert(0, f"TV: {cfg['name']}   target white {cfg['white_point']}")
+    text = "\n".join(lines)
+    print("\n" + text)
+    stamp = datetime.now().strftime("%Y%m%d-%H%M")
+    rdir = os.path.join(PROFILES_DIR, cfg["_slug"], "reports")
+    os.makedirs(rdir, exist_ok=True)
+    path = os.path.join(rdir, f"report-{stamp}")
+    with open(path + ".txt", "w", encoding="utf-8") as f:
+        f.write(text + "\n")
+    with open(path + ".csv", "w", encoding="utf-8") as f:
+        f.write("level,Y,gamma,R%,G%,B%,dE2000,x,y\n")
+        for row in rows:
+            f.write(",".join(f"{v:.4f}" if isinstance(v, float) else str(v) for v in row) + "\n")
+    print(f"\n  Saved {path}.txt and .csv")
+
+
+# ----------------------------------------------------------------- knob mode (pots without numbers)
+#
+# For sets adjusted with screwdriver pots (older Sony PVM/BVM BKG and GAIN pots), the
+# tool can't count steps, so it gives live bars instead. It still avoids see-sawing:
+# while you set BKG on the dark grey it aims slightly off-centre, at exactly the point
+# where the following GAIN adjustment pulls both greys to 100% together.
+
+def key_pressed():
+    if DEMO:            # the simulated hand finishes by itself; piped demo input must not be eaten
+        return False
+    if os.name == "nt":
+        import msvcrt
+        hit = False
+        while msvcrt.kbhit():
+            msvcrt.getwch()
+            hit = True
+        return hit
+    import select
+    if select.select([sys.stdin], [], [], 0)[0]:
+        sys.stdin.readline()
+        return True
+    return False
+
+
+def demo_hand(cfg, ch, kind, dev):
+    """Demo only: a simulated person turning the pot part of the way."""
+    tv = cfg.get("_demo_tv")
+    if tv:
+        tv.knobs[ch + kind] += -dev / (2.5 if kind == "c" else 1.2) * 0.6
+
+
+def live_phase(vtg, meter, cfg, pct, kind, aims, tol):
+    """Live R/B bars at one grey level until both are on their aim twice in a row, or a key is pressed."""
+    vtg.show(pct)
+    print(f"  Press Enter when done (it also stops by itself when both are on target).")
+    good = 0
+    while True:
+        XYZ = meter.read()
+        r, g, b = xyz_to_rgb_balance(*XYZ)
+        if XYZ[1] <= 0.01 or g <= 0:
+            raise RuntimeError("The grey reads as black. Is the meter on the white box?")
+        err = {"r": 100 * r / g - 100, "b": 100 * b / g - 100}
+        parts = []
+        for ch in "rb":
+            dev = err[ch] - aims[ch]
+            name = nm(cfg, ch + kind)
+            if abs(dev) <= tol:
+                parts.append(f"{name}: OK      ")
+            else:
+                parts.append(f"{name}: {'less' if dev > 0 else 'more'} {abs(dev):4.1f}%")
+            demo_hand(cfg, ch, kind, dev if abs(dev) > tol else 0)
+        bars = "  ".join(f"{c.upper()} {bar(100 + err[c] - aims[c], 16)}" for c in "rb")
+        print(f"  {pct}%  {bars}   " + " | ".join(parts))
+        good = good + 1 if all(abs(err[c] - aims[c]) <= tol for c in "rb") else 0
+        if good >= 2 or key_pressed():
+            return
+
+
+def screen_balance_knobs(vtg, meter, cfg):
+    (lo, hi), tol = check_levels(cfg), cfg["tolerance"]
+    has_cut = any(k in adjust_keys(cfg) for k in ("rc", "bc"))
+    a = lo / hi
+    print("\n== Step 3: White balance (pots) ==")
+    print(f"""  'more/less' means more or less of that colour. The first turn tells you which
+  way the pot goes. Turn slowly - each reading takes a few seconds.
+  Green is the reference; you only touch Red and Blue.""")
+    for cycle in range(1, 6):
+        rl, bl, _, _, _ = measure_balance(vtg, meter, lo)
+        rh, bh, _, _, _ = measure_balance(vtg, meter, hi)
+        print(f"\n  Check {cycle}:  dark {lo}%  R {100 + rl:.1f}%  B {100 + bl:.1f}%    "
+              f"bright {hi}%  R {100 + rh:.1f}%  B {100 + bh:.1f}%")
+        if all(abs(v) <= tol for v in (rl, bl, rh, bh)):
+            print("  DONE - both greys are within tolerance. Run the Full report to check all levels.")
+            return
+        if has_cut:
+            aims = {"r": (rh - a * rl) / (1 - a), "b": (bh - a * bl) / (1 - a)}
+            print(f"\n  1) {nm(cfg, 'rc')} / {nm(cfg, 'bc')} on the DARK grey. Centre the bars "
+                  f"(they already include the offset that the {nm(cfg, 'rd')} / {nm(cfg, 'bd')} step will remove).")
+            live_phase(vtg, meter, cfg, lo, "c", aims, tol / 2)
+        print(f"\n  2) {nm(cfg, 'rd')} / {nm(cfg, 'bd')} on the BRIGHT grey. Centre the bars.")
+        live_phase(vtg, meter, cfg, hi, "d", {"r": 0.0, "b": 0.0}, tol / 2)
+    print("  Stopped after 5 checks. Run the Full report and send it to Claude if it still won't settle.")
+
+
+def screen_white_knob(vtg, meter, cfg):
+    target = cfg["white_target"]
+    print(f"\n== Step 2: Peak white (Contrast knob) ==\n  Target {target} cd/m2. Turn Contrast slowly; "
+          "stop earlier if the white box blooms or the picture size breathes.")
+    vtg.show(100)
+    print("  Press Enter when done.")
+    while True:
+        Y = meter.read()[1]
+        err = Y - target
+        tip = "on target" if abs(err) <= max(2.0, 0.02 * target) else ("lower" if err > 0 else "raise") + f" contrast ({abs(err):.0f} cd/m2 {'over' if err > 0 else 'under'})"
+        print(f"  White {Y:6.1f} cd/m2   {tip}")
+        tv = cfg.get("_demo_tv")
+        if tv:
+            tv.knobs["c"] -= err / 3 * 0.6
+        if key_pressed() or (tv and abs(err) <= 2):
+            return
+
+
+def screen_white_any(vtg, meter, cfg):
+    (screen_white_knob if str(cfg["contrast"]).lower().startswith("knob") else screen_white)(vtg, meter, cfg)
+
+
+def screen_balance_any(vtg, meter, cfg):
+    (screen_balance_knobs if str(cfg["controls"]).lower().startswith("knob") else screen_balance)(vtg, meter, cfg)
+
+
+# ----------------------------------------------------------------- profiles
+
+PROFILES_DIR = os.path.join(HERE, "profiles")
+GLOBAL_FILE = os.path.join(HERE, "vtgcal.json")
+GLOBAL_DEFAULTS = {"port": "", "spotread": "", "display_type": "r", "last_profile": ""}
+
+PROFILE_DEFAULTS = {
+    "name": "", "white_point": "D65", "gamma": 2.4, "white_target": 100.0,
+    "low_level": 30, "high_level": 80, "tolerance": 1.0,
+    "controls": "numbers", "adjust": "rc,bc,rd,bd", "names": {}, "limits": "",
+    "contrast": "numbers", "sync": "RGBS", "vtg_rate": "480i 60 Hz", "notes": "",
+}
+PROFILE_HELP = {
+    "name": "name shown in the list",
+    "white_point": "D65 (video standard) or D93 (bluer, Japanese/broadcast) or x,y e.g. 0.300,0.315",
+    "gamma": "target gamma; 2.4 for a dark room, 2.2 for a lit room",
+    "white_target": "peak white in cd/m2 (80-120 typical; PVM/BVMs often 100)",
+    "low_level": "dark grey % used for cutoff/bias/BKG",
+    "high_level": "bright grey % used for drive/gain",
+    "tolerance": "+-% the R and B balance must reach",
+    "controls": "numbers (menu values) or knobs (pots without numbers)",
+    "adjust": "controls you will turn: rc gc bc = R/G/B cutoff (bias, BKG, black offset), "
+              "rd gd bd = R/G/B drive (gain), comma separated",
+    "names": "what the set calls each control",
+    "limits": "lowest-highest value each control accepts, e.g. rc:0-15,gc:0-15,rd:0-63,bd:0-63 (empty = unknown)",
+    "contrast": "numbers or knob",
+    "sync": "VTG sync type: RGBS, RGBHV, RGsB",
+    "vtg_rate": "reminder of which VTG rate to pick on its front panel",
+    "notes": "anything: input used, service menu code, cable...",
+}
+TEMPLATES = [
+    ("Bang & Olufsen BeoVision 3-28 (from its service manual)",
+     {"adjust": "rc,gc,rd,bd", "contrast": "numbers",
+      "names": {"rc": "BLACK OFFSET R", "gc": "BLACK OFFSET G", "rd": "R-DR", "gd": "G-DR", "bd": "B-DR"},
+      "notes": "Service mode: open a SETUP menu, Beo4 0 0 GO within 3 s -> MONITOR -> PICTURE ADJUSTMENTS. "
+               "Do not change OFFSET REGULATION. Manual adjusts with TV MENU-OPTIONS-PICTURE "
+               "Brightness/Contrast/Colour at 32. No blue black offset: blue is the black reference."}),
+    ("Generic service menu with numbers (R/B cutoff + R/B drive)",
+     {"adjust": "rc,bc,rd,bd", "contrast": "numbers"}),
+    ("Sony BVM-D / PVM with menu white balance (BIAS / GAIN)",
+     {"adjust": "rc,bc,rd,bd", "contrast": "knob", "low_level": 20, "high_level": 100,
+      "names": {"rc": "R BIAS", "gc": "G BIAS", "bc": "B BIAS", "rd": "R GAIN", "gd": "G GAIN", "bd": "B GAIN"},
+      "notes": "COLOR TEMP ADJ -> MANUAL -> ADJUST: CONTRAST knob = R, BRIGHT = G, CHROMA = B, UP/DOWN toggles "
+               "gain/bias, ENTER stores. Sony factory: 20 IRE window 2.7 cd/m2, 100 IRE 120 cd/m2, "
+               "D65 0.313/0.329, D93 0.283/0.297. Green is left as the reference."}),
+    ("Sony PVM/BVM with screwdriver pots (BKG / GAIN, no numbers)",
+     {"controls": "knobs", "adjust": "rc,bc,rd,bd", "contrast": "knob",
+      "names": {"rc": "R BKG", "gc": "G BKG", "bc": "B BKG", "rd": "R GAIN", "gd": "G GAIN", "bd": "B GAIN"}}),
+]
+
+
+def slugify(name):
+    return re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-") or "tv"
+
+
+def list_profiles():
+    out = []
+    if os.path.isdir(PROFILES_DIR):
+        for d in sorted(os.listdir(PROFILES_DIR)):
+            if os.path.exists(os.path.join(PROFILES_DIR, d, "profile.json")):
+                out.append(load_profile(d))
+    return out
+
+
+def load_profile(slug):
+    prof = dict(PROFILE_DEFAULTS)
+    with open(os.path.join(PROFILES_DIR, slug, "profile.json"), encoding="utf-8") as f:
+        prof.update(json.load(f))
+    prof["_slug"] = slug
+    return prof
+
+
+def save_config(prof):
+    """Save the active profile (name kept for the calls in the screens above)."""
+    d = os.path.join(PROFILES_DIR, prof["_slug"])
+    os.makedirs(d, exist_ok=True)
+    tmp = os.path.join(d, "profile.json.tmp")
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump({k: v for k, v in prof.items() if not k.startswith("_")}, f, indent=2)
+    os.replace(tmp, os.path.join(d, "profile.json"))
+
+
+def load_global():
+    g = dict(GLOBAL_DEFAULTS)
+    if os.path.exists(GLOBAL_FILE):
+        with open(GLOBAL_FILE, encoding="utf-8") as f:
+            g.update(json.load(f))
+    return g
+
+
+def save_global(g):
+    with open(GLOBAL_FILE, "w", encoding="utf-8") as f:
+        json.dump(g, f, indent=2)
+
+
+def set_white_point(prof):
+    global WP
+    v = str(prof["white_point"]).upper().replace(" ", "")
+    if v in WHITE_POINTS:
+        WP = WHITE_POINTS[v]
+    else:
+        try:
+            x, y = (float(t) for t in v.split(","))
+            WP = (x, y)
+        except ValueError:
+            print(f"  (white point {prof['white_point']!r} not understood - using D65)")
+            WP = D65
+
+
+def activate(prof, vtg, g):
+    set_white_point(prof)
+    g["last_profile"] = prof["_slug"]
+    save_global(g)
+    try:
+        vtg.setup(prof["sync"])
+    except VTGError as e:
+        print("  (warning)", e)
+    print(f"\n  Active TV: {prof['name']}   white {prof['white_point']}, gamma {prof['gamma']}, "
+          f"{prof['white_target']:.0f} cd/m2, sync {prof['sync']}")
+    print(f"  Set the VTG front panel to: {prof['vtg_rate']}")
+    if prof["notes"]:
+        print(f"  Notes: {prof['notes']}")
+    print("  Let this set warm up 30 minutes and degauss it before measuring.")
+
+
+def new_profile():
+    print("\n== New TV profile ==")
+    name = ask("  Name (e.g. 'PVM-20M4 bedroom'): ").strip()
+    if not name:
+        return None
+    slug = base = slugify(name)
+    i = 2
+    while os.path.exists(os.path.join(PROFILES_DIR, slug)):
+        slug, i = f"{base}-{i}", i + 1
+    for i, (label, _) in enumerate(TEMPLATES, 1):
+        print(f"  {i}. {label}")
+    t = ask("  Which kind of set? [1]: ").strip() or "1"
+    prof = dict(PROFILE_DEFAULTS)
+    prof.update(TEMPLATES[int(t) - 1][1] if t.isdigit() and 1 <= int(t) <= len(TEMPLATES) else {})
+    prof["name"], prof["_slug"] = name, slug
+    print("  Press Enter to keep a value in [brackets].")
+    print(f"  Controls: " + ", ".join(f"{k}={nm(prof, k)}" for k in adjust_keys(prof)))
+    for k in ("white_point", "white_target", "gamma", "sync", "vtg_rate", "adjust", "names", "notes"):
+        edit_field(prof, k)
+    save_config(prof)
+    print(f"  Saved. The first white balance on this set takes a few more rounds while it learns.")
+    return prof
+
+
+def adjust_keys(cfg):
+    a = cfg["adjust"]
+    parts = re.split(r"[\s,;]+", a.lower()) if isinstance(a, str) else a
+    out = []
+    for k in parts:
+        if k in ALL_KEYS and k not in out:
+            out.append(k)
+    return out
+
+
+def edit_field(prof, k):
+    if k == "names":
+        if ask("  Rename controls? (y/N): ").strip().lower() == "y":
+            names = dict(prof.get("names") or {})
+            for key in adjust_keys(prof):
+                v = ask(f"    {key} [{nm(prof, key)}]: ").strip()
+                if v:
+                    names[key] = v
+            prof["names"] = names
+        return
+    v = ask(f"  {k} - {PROFILE_HELP[k]}\n    [{prof[k]}]: ").strip()
+    if v:
+        d = PROFILE_DEFAULTS[k]
+        try:
+            prof[k] = float(v) if isinstance(d, float) else int(v) if isinstance(d, int) else v
+        except ValueError:
+            print("    (not a number - unchanged)")
+
+
+def screen_profiles(current, vtg, g):
+    while True:
+        profs = list_profiles()
+        print("\n== TV profiles ==")
+        for i, p in enumerate(profs, 1):
+            last = p.get("reports", [])[-1:] or [None]
+            info = (f"last report {last[0]['date']}, dE avg {last[0]['avg_de']:.1f}" if last[0] else "no report yet")
+            mark = "*" if current and p["_slug"] == current["_slug"] else " "
+            print(f"  {mark}{i}. {p['name']:28s} {p['white_point']:4s} {p['controls']:7s} {info}")
+        print("  n. New profile   d. Delete a profile   b. Back")
+        c = ask("> ").strip().lower()
+        if c == "n":
+            p = new_profile()
+            if p:
+                activate(p, vtg, g)
+                return p
+        elif c == "d" and profs:
+            n = ask("  Number to delete: ").strip()
+            if n.isdigit() and 1 <= int(n) <= len(profs):
+                p = profs[int(n) - 1]
+                if ask(f"  Type the name '{p['name']}' to delete it and its reports: ").strip() == p["name"]:
+                    shutil.rmtree(os.path.join(PROFILES_DIR, p["_slug"]))
+                    print("  Deleted.")
+                    if current and current["_slug"] == p["_slug"]:
+                        current = None
+        elif c.isdigit() and 1 <= int(c) <= len(profs):
+            p = profs[int(c) - 1]
+            activate(p, vtg, g)
+            return p
+        elif c in ("b", ""):
+            if current or INPUT_CLOSED:
+                return current
+            print("  Create or pick a profile first.")
+
+
+def screen_settings(prof, g):
+    print(f"\n== Settings for {prof['name']} ==  (Enter keeps the value)")
+    for k in PROFILE_DEFAULTS:
+        edit_field(prof, k)
+    if prof.get("J") and ask("  Forget what was learned about this set's controls? (y/N): ").strip().lower() == "y":
+        for k in ("J", "J_keys", "J_exact", "history", "contrast_k"):
+            prof.pop(k, None)
+    if ask("  Re-enter the current service values? (y/N): ").strip().lower() == "y":
+        prof["values"] = {}
+    save_config(prof)
+    set_white_point(prof)
+    print("\n  Laptop settings:")
+    for k, help_ in (("port", "COM port of the USB-serial adapter"), ("spotread", "path to spotread.exe"),
+                     ("display_type", "spotread -y letter for the ColorMunki (r = CRT/refresh)")):
+        v = ask(f"  {k} - {help_}\n    [{g[k]}]: ").strip()
+        if v:
+            g[k] = v
+    save_global(g)
+
+
+# ----------------------------------------------------------------- setup
+
+def find_port(g):
+    if g["port"]:
+        return g["port"]
+    from serial.tools import list_ports
+    ports = list(list_ports.comports())
+    for i, p in enumerate(ports, 1):
+        print(f"  {i}. {p.device}  {p.description}")
+    if len(ports) == 1:
+        g["port"] = ports[0].device
+    elif ports:
+        while True:
+            n = ask("  Which one is the USB-serial adapter? (number) ").strip()
+            if n.isdigit() and 1 <= int(n) <= len(ports):
+                g["port"] = ports[int(n) - 1].device
+                break
+    else:
+        g["port"] = ask("  No COM ports found. Type the port (e.g. COM3): ").strip()
+    save_global(g)
+    return g["port"]
+
+
+def find_spotread(g):
+    if g["spotread"] and os.path.exists(g["spotread"]):
+        return g["spotread"]
+    found = shutil.which("spotread")
+    if not found:
+        import glob
+        for pattern in (r"C:\Argyll*\bin\spotread.exe", r"C:\Program Files\Argyll*\bin\spotread.exe",
+                        os.path.expanduser(r"~\Argyll*\bin\spotread.exe"), os.path.join(HERE, "Argyll*", "bin", "spotread.exe")):
+            hits = glob.glob(pattern)
+            if hits:
+                found = hits[0]
+                break
+    if not found:
+        found = ask("  Where is spotread.exe? (e.g. C:\\Argyll_V3.3.0\\bin\\spotread.exe): ").strip().strip('"')
+    g["spotread"] = found
+    save_global(g)
+    return found
+
+
+def demo_setup():
+    """Separate demo folder with two example sets, so the real profiles are never touched."""
+    global PROFILES_DIR, GLOBAL_FILE
+    PROFILES_DIR = os.path.join(HERE, "demo-profiles")
+    GLOBAL_FILE = os.path.join(HERE, "vtgcal-demo.json")
+    if not list_profiles():
+        demos = (("BeoVision 3-28 (demo)", TEMPLATES[0][1], {"rc": 5, "gc": 9, "rd": 39, "bd": 34, "c": 32}),
+                 ("BVM-D14 (demo, menu)", TEMPLATES[2][1], {"rc": 0, "bc": 0, "rd": 0, "bd": 0}),
+                 ("PVM-2130 (demo, pots)", TEMPLATES[3][1], {}))
+        for name, tpl, values in demos:
+            p = dict(PROFILE_DEFAULTS, **tpl)
+            p.update(name=name, _slug=slugify(name), values=dict(values))
+            save_config(p)
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--demo", action="store_true", help="simulate the VTG, meter and TV")
+    args = ap.parse_args()
+
+    if args.demo:
+        global DEMO
+        DEMO = True
+        demo_setup()
+        g = load_global()
+        tv = FakeTV()
+        vtg, meter = FakeVTG(tv), FakeMeter(tv)
+        print("DEMO MODE - simulated hardware (each profile drives the same simulated set)")
+    else:
+        g = load_global()
+        print("Before you start: TV on for 30 minutes, room dark, HCFR closed, meter on the screen centre.")
+        try:
+            import serial  # noqa: F401
+        except ImportError:
+            print("pyserial is missing. Run:  pip install pyserial")
+            return
+        while True:
+            try:
+                vtg = VTG(find_port(g))
+                break
+            except Exception as e:  # serial.SerialException and friends
+                print(f"  Could not open {g['port']}: {e}")
+                g["port"] = ""
+                if ask("  Pick the port again? (Y/n): ").strip().lower() == "n":
+                    return
+        meter = Meter(find_spotread(g), g["display_type"])
+        tv = None
+
+    prof = None
+    if g["last_profile"] and os.path.exists(os.path.join(PROFILES_DIR, g["last_profile"], "profile.json")):
+        prof = load_profile(g["last_profile"])
+        activate(prof, vtg, g)
+    else:
+        prof = screen_profiles(None, vtg, g)
+    if not prof:
+        return
+
+    menu = [("Test connection", screen_test), ("Step 1: Black level (Brightness)", screen_black),
+            ("Step 2: Peak white (Contrast)", screen_white_any), ("Step 3: White balance", screen_balance_any),
+            ("Full measurement + report", screen_report)]
+    while True:
+        print(f"\n==== VTG Calibrator ====   TV: {prof['name']}")
+        for i, (name, _) in enumerate(menu, 1):
+            print(f"  {i}. {name}")
+        print("  p. Switch TV / profiles   s. Settings   q. Quit")
+        try:
+            choice = input("> ").strip().lower()
+        except EOFError:
+            break
+        if choice == "q":
+            break
+        if choice == "p":
+            prof = screen_profiles(prof, vtg, g)
+            continue
+        if choice == "s":
+            screen_settings(prof, g)
+            continue
+        if choice.isdigit() and 1 <= int(choice) <= len(menu):
+            prof["_demo_tv"] = tv
+            try:
+                menu[int(choice) - 1][1](vtg, meter, prof)
+            except (VTGError, RuntimeError) as e:
+                print("\n  PROBLEM:", e)
+            except KeyboardInterrupt:
+                print("\n  stopped.")
+
+
+if __name__ == "__main__":
+    main()
