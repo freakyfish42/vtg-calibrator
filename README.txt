@@ -68,6 +68,10 @@ MORE TOOLS (menu)
   HTML report      - every Full report also saves an .html with charts and opens it.
 
 CRT ACCURACY
+  Meter correction from phosphors (menu): measures full red, green and blue and
+  maps them onto the known phosphor colours (SMPTE-C / EBU / Rec.709 / your own),
+  keeping the measured brightness. Make it once on the most trusted set (the BVM),
+  cross-check against its factory D65/D93 white, then copy it to similar sets.
   "Test connection" lists the display types your ColorMunki offers. Use the CRT /
   refresh one. If you have a CRT .ccss correction file, set it per TV under
   Settings -> ccss.

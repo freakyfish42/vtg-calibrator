@@ -221,6 +221,12 @@ class VTG:
 
 # ----------------------------------------------------------------- meter via ArgyllCMS spotread
 
+def apply_matrix(XYZ, M):
+    if not M:
+        return XYZ
+    return tuple(max(0.0, sum(M[i][j] * XYZ[j] for j in range(3))) for i in range(3))
+
+
 class NoVTG:
     """Stand-in when the VTG isn't connected: only screens that don't need it work."""
     def __getattr__(self, name):
@@ -236,6 +242,7 @@ class Meter:
     def __init__(self, spotread, display_type):
         self.exe, self.dtype = spotread, display_type
         self.ccss = ""            # optional spectral correction file for this set's phosphors (set per profile)
+        self.matrix = None        # optional 3x3 XYZ correction from "Meter correction from phosphors"
         self.last_output = ""
 
     def read(self):
@@ -256,7 +263,7 @@ class Meter:
         m = re.search(r"XYZ:\s*([-\d.]+)\s+([-\d.]+)\s+([-\d.]+)", self.last_output)
         if not m:
             raise RuntimeError("No reading from spotread. Its output was:\n" + self.last_output)
-        return tuple(max(0.0, float(v)) for v in m.groups())
+        return apply_matrix(tuple(max(0.0, float(v)) for v in m.groups()), self.matrix)
 
     def display_types(self):
         """The -y choices this meter offers (built-in and installed corrections), from spotread's help."""
@@ -351,10 +358,11 @@ class FakeMeter:
         self.tv = tv
 
     ccss = ""
+    matrix = None
 
     def read(self):
         time.sleep(0.3)
-        return self.tv.light()
+        return apply_matrix(self.tv.light(), self.matrix)
 
     def display_types(self):
         return ["    n Non-refresh (Generic) [demo]", "    r Refresh (Generic) [demo]"]
@@ -581,6 +589,110 @@ def apply_demo(cfg, old, new):
 
 
 SMPTE_C = {"red": (0.630, 0.340), "green": (0.310, 0.595), "blue": (0.155, 0.070)}
+PHOSPHORS = {"SMPTE-C": SMPTE_C,
+             "EBU": {"red": (0.640, 0.330), "green": (0.290, 0.600), "blue": (0.150, 0.060)},
+             "Rec.709": {"red": (0.640, 0.330), "green": (0.300, 0.600), "blue": (0.150, 0.060)}}
+
+
+def mat_inv(M):
+    cols = [lin_solve(M, [1.0 if i == k else 0.0 for i in range(3)]) for k in range(3)]
+    if any(c is None for c in cols):
+        return None
+    return [[cols[k][i] for k in range(3)] for i in range(3)]
+
+
+def mat_mul(A, B):
+    return [[sum(A[i][k] * B[k][j] for k in range(3)) for j in range(3)] for i in range(3)]
+
+
+def screen_meter_correction(vtg, meter, cfg):
+    """Correct the ColorMunki for CRT phosphors: measured R/G/B are mapped onto known phosphor colours,
+    keeping each colour's measured brightness. White and greys follow automatically."""
+    print("\n== Meter correction from phosphors ==")
+    others = [p for p in list_profiles() if p.get("meter_matrix") and p["_slug"] != cfg["_slug"]]
+    print("""  Best made once on your most trusted set (e.g. the BVM), then copied to the others
+  with the same kind of tube. Meter on the screen centre; the set warmed up.""")
+    if others:
+        for i, p in enumerate(others, 1):
+            print(f"   {i}. copy the correction from '{p['name']}' ({p.get('meter_matrix_info', {}).get('phosphors', '?')})")
+        a = ask("  Number to copy, or Enter to measure on THIS set: ").strip()
+        if a.isdigit() and 1 <= int(a) <= len(others):
+            src = others[int(a) - 1]
+            cfg["meter_matrix"] = src["meter_matrix"]
+            cfg["meter_matrix_info"] = dict(src.get("meter_matrix_info", {}), copied_from=src["name"])
+            save_config(cfg)
+            meter.matrix = cfg["meter_matrix"]
+            print(f"  Copied. Readings on this set are now corrected the same way as on '{src['name']}'.")
+            return
+    old = meter.matrix
+    meter.matrix = None                      # measure raw
+    try:
+        raw = {}
+        for colour in ("red", "green", "blue", "white"):
+            print(f"  measuring {colour}...")
+            vtg.show(100, colour)
+            raw[colour] = meter.read()
+        vtg.show(100)
+    finally:
+        meter.matrix = old
+    mxy = {c: xyz_to_xy(*raw[c]) for c in raw}
+    print("\n  Meter reads (uncorrected):")
+    for c in ("red", "green", "blue", "white"):
+        print(f"    {c:6s} x {mxy[c][0]:.4f}  y {mxy[c][1]:.4f}   Y {raw[c][1]:.2f}")
+    dist = {name: sum(math.hypot(mxy[c][0] - ref[c][0], mxy[c][1] - ref[c][1]) for c in ("red", "green", "blue"))
+            for name, ref in PHOSPHORS.items()}
+    best = min(dist, key=dist.get)
+    print("\n  Closest phosphor standard: " + ", ".join(f"{n} {d:.3f}" for n, d in sorted(dist.items(), key=lambda t: t[1])))
+    a = ask(f"  Use which? Enter = {best} | SMPTE-C / EBU / Rec.709 | or type r,g,b x/y e.g. "
+            "'0.63 0.34 0.31 0.595 0.155 0.07': ").strip()
+    if not a:
+        name, ref = best, PHOSPHORS[best]
+    elif a.upper().replace(" ", "") in {k.upper(): 0 for k in PHOSPHORS}:
+        name = next(k for k in PHOSPHORS if k.upper() == a.upper().replace(" ", ""))
+        ref = PHOSPHORS[name]
+    else:
+        nums = [float(t) for t in re.findall(r"[0-9.]+", a)]
+        if len(nums) != 6:
+            print("  Need 6 numbers - nothing changed.")
+            return
+        name = "custom"
+        ref = {"red": tuple(nums[0:2]), "green": tuple(nums[2:4]), "blue": tuple(nums[4:6])}
+    shift = max(math.hypot(mxy[c][0] - ref[c][0], mxy[c][1] - ref[c][1]) for c in ("red", "green", "blue"))
+    Mm = [[raw[c][i] for c in ("red", "green", "blue")] for i in range(3)]
+    Mr = [[xyY_to_XYZ(ref[c][0], ref[c][1], raw[c][1])[i] for c in ("red", "green", "blue")] for i in range(3)]
+    inv = mat_inv(Mm)
+    if not inv:
+        print("  Could not compute a correction (are the colour fields really red/green/blue?).")
+        return
+    C = mat_mul(Mr, inv)
+    wc = apply_matrix(raw["white"], C)
+    wxy = xyz_to_xy(*wc)
+    print(f"\n  Largest primary correction: {shift:.4f} in x/y"
+          + ("   (large - check that the set really has these phosphors)" if shift > 0.02 else ""))
+    print(f"  White: meter said x {mxy['white'][0]:.4f} y {mxy['white'][1]:.4f}  ->  corrected x {wxy[0]:.4f} y {wxy[1]:.4f}")
+    chk = ask("  Cross-check: if this set's white is trusted (e.g. BVM factory D65/D93), type D65 or D93 (Enter = skip): ").strip().upper()
+    if chk in WHITE_POINTS:
+        t = WHITE_POINTS[chk]
+        d = math.hypot(wxy[0] - t[0], wxy[1] - t[1])
+        d0 = math.hypot(mxy["white"][0] - t[0], mxy["white"][1] - t[1])
+        verdict = (f"the set's white is far from {chk} either way, so it isn't sitting at {chk} right now - "
+                   f"this check can't judge the correction (select the set's {chk} preset, or skip)"
+                   if min(d, d0) > 0.01 else
+                   "they agree - the correction and the set's white confirm each other" if d < 0.003 else
+                   "corrected reading is closer to the trusted white - correction helps" if d < d0 else
+                   "corrected reading moved AWAY from the trusted white - either the set's white has drifted, "
+                   "or the phosphor guess is wrong; think twice before using it")
+        print(f"  Distance to {chk}: uncorrected {d0:.4f}, corrected {d:.4f}  ->  {verdict}")
+    if ask("  Save and use this correction for this set? (Y/n): ").strip().lower() == "n":
+        print("  Not saved.")
+        return
+    cfg["meter_matrix"] = [[round(v, 6) for v in row] for row in C]
+    cfg["meter_matrix_info"] = {"phosphors": name, "date": datetime.now().strftime("%Y-%m-%d %H:%M"),
+                                "max_shift": round(shift, 4), "meter_white_xy": [round(v, 4) for v in mxy["white"]]}
+    save_config(cfg)
+    meter.matrix = cfg["meter_matrix"]
+    print("  Saved. All readings for this set are corrected from now on. Copy it to similar sets from their"
+          " profile (same menu item). Settings -> 'forget' does not remove it; run this again to replace it.")
 
 
 def display_matrix(cfg):
@@ -1534,7 +1646,8 @@ def main():
             ("Step 2: Peak white (Contrast)", screen_white_any), ("Step 3: White balance", screen_balance_any),
             ("Full measurement + report", screen_report),
             ("Chroma / Phase for component and composite inputs", screen_chroma),
-            ("BVM probe mode: let a Sony BVM calibrate itself (experimental)", screen_probe)]
+            ("BVM probe mode: let a Sony BVM calibrate itself (experimental)", screen_probe),
+            ("Meter correction from phosphors (make on the BVM, copy to similar sets)", screen_meter_correction)]
     while True:
         print(f"\n==== VTG Calibrator ====   TV: {prof['name']}")
         for i, (name, _) in enumerate(menu, 1):
@@ -1556,6 +1669,7 @@ def main():
             prof["_demo_tv"] = tv
             prof["_global"] = g
             meter.ccss = prof.get("ccss", "")
+            meter.matrix = prof.get("meter_matrix")
             try:
                 menu[int(choice) - 1][1](vtg, meter, prof)
             except (VTGError, RuntimeError) as e:
