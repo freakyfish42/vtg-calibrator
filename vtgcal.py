@@ -221,15 +221,31 @@ class VTG:
 
 # ----------------------------------------------------------------- meter via ArgyllCMS spotread
 
+class NoVTG:
+    """Stand-in when the VTG isn't connected: only screens that don't need it work."""
+    def __getattr__(self, name):
+        def missing(*a, **k):
+            raise VTGError("The VTG isn't connected in this session (restart the program with it plugged in).")
+        return missing
+
+    def setup(self, sync="RGBS"):
+        pass
+
+
 class Meter:
     def __init__(self, spotread, display_type):
         self.exe, self.dtype = spotread, display_type
+        self.ccss = ""            # optional spectral correction file for this set's phosphors (set per profile)
         self.last_output = ""
 
     def read(self):
         cmd = [self.exe, "-O"]
         if self.dtype:
             cmd += ["-y", self.dtype]
+        if self.ccss:
+            if not os.path.exists(self.ccss):
+                raise RuntimeError(f"Correction file not found: {self.ccss} (Settings -> ccss)")
+            cmd += ["-X", self.ccss]
         try:
             p = subprocess.run(cmd, capture_output=True, text=True, timeout=90, stdin=subprocess.DEVNULL)
         except subprocess.TimeoutExpired:
@@ -242,6 +258,24 @@ class Meter:
             raise RuntimeError("No reading from spotread. Its output was:\n" + self.last_output)
         return tuple(max(0.0, float(v)) for v in m.groups())
 
+    def display_types(self):
+        """The -y choices this meter offers (built-in and installed corrections), from spotread's help."""
+        try:
+            p = subprocess.run([self.exe, "-?"], capture_output=True, text=True, timeout=30, stdin=subprocess.DEVNULL)
+        except (OSError, subprocess.TimeoutExpired):
+            return []
+        out, grab = [], False
+        for line in (p.stdout + p.stderr).splitlines():
+            if re.match(r"\s*-y\b", line):
+                grab = True
+                continue
+            if grab:
+                if re.match(r"\s*-\w", line):
+                    break
+                if line.strip():
+                    out.append(line.rstrip())
+        return out
+
 
 # ----------------------------------------------------------------- demo mode (no hardware)
 
@@ -249,7 +283,7 @@ class FakeTV:
     """A slightly mis-adjusted CRT for --demo. Its service 'knobs' respond like a real set would."""
     def __init__(self):
         self.pct, self.colour = 100, "white"
-        self.knobs = {k: 0 for k in ("rc", "gc", "bc", "rd", "gd", "bd", "c")}
+        self.knobs = {k: 0 for k in ("rc", "gc", "bc", "rd", "gd", "bd", "c", "chroma", "phase")}
 
     def light(self):
         import random
@@ -261,10 +295,26 @@ class FakeTV:
                "b": -0.010 + 0.003 * self.knobs["bc"]}
         contrast = 0.85 * (1 + 0.03 * self.knobs["c"])
         X = Y = Z = 0.0
-        for k, bit in (("r", 4), ("g", 2), ("b", 1)):
-            if not CH[self.colour] & bit:
+        if self.colour.startswith("bar:"):
+            # 75% SMPTE bar through a decoder whose chroma gain/phase are off
+            bar_rgb = {"grey": (1, 1, 1), "yellow": (1, 1, 0), "cyan": (0, 1, 1), "green": (0, 1, 0),
+                       "magenta": (1, 0, 1), "red": (1, 0, 0), "blue": (0, 0, 1)}[self.colour[4:]]
+            r, g, b = (0.75 * c for c in bar_rgb)
+            yy = 0.299 * r + 0.587 * g + 0.114 * b
+            u, v = 0.492 * (b - yy), 0.877 * (r - yy)
+            cg = 1.08 + 0.02 * self.knobs["chroma"]
+            ang = math.radians(4 - 1.5 * self.knobs["phase"])
+            u, v = cg * (u * math.cos(ang) - v * math.sin(ang)), cg * (u * math.sin(ang) + v * math.cos(ang))
+            sig = {"r": yy + v / 0.877, "b": yy + u / 0.492}
+            sig["g"] = (yy - 0.299 * sig["r"] - 0.114 * sig["b"]) / 0.587
+            levels = {k: min(1.1, max(0.0, sig[k])) for k in "rgb"}
+        else:
+            levels = {k: (self.pct / 100 if CH[self.colour] & bit else None)
+                      for k, bit in (("r", 4), ("g", 2), ("b", 1))}
+        for k in "rgb":
+            if levels[k] is None:
                 continue
-            v = max(0.0, self.pct / 100 + cut[k])
+            v = max(0.0, levels[k] + cut[k])
             y = contrast * Ywhite[k] * gain[k] * v ** 2.5 * (1 + random.uniform(-0.003, 0.003))
             px, py = prim[k]
             X += px * y / py
@@ -289,6 +339,9 @@ class FakeVTG:
     def channels(self, value):
         pass
 
+    def show_bar(self, name):      # demo only: the meter "moves" to a colour bar
+        self.tv.colour = "bar:" + name
+
     def info(self):
         return {"summary": "DEMO", "part number": "60-564-02", "scan rate": "Rte 1*7", "pattern": "16"}
 
@@ -297,9 +350,14 @@ class FakeMeter:
     def __init__(self, tv):
         self.tv = tv
 
+    ccss = ""
+
     def read(self):
         time.sleep(0.3)
         return self.tv.light()
+
+    def display_types(self):
+        return ["    n Non-refresh (Generic) [demo]", "    r Refresh (Generic) [demo]"]
 
 
 # ----------------------------------------------------------------- screens
@@ -312,6 +370,8 @@ def ask(prompt):
     try:
         return input(prompt)
     except EOFError:
+        if INPUT_CLOSED:            # input is gone (piped run ended): leave the screen instead of looping
+            raise KeyboardInterrupt
         INPUT_CLOSED = True
         return ""
 
@@ -332,6 +392,13 @@ def screen_test(vtg, meter, cfg):
     XYZ = meter.read()
     x, y = xyz_to_xy(*XYZ)
     print(f"  OK: Y = {XYZ[1]:.2f} cd/m2   x = {x:.4f}  y = {y:.4f}")
+    types = meter.display_types()
+    if types:
+        print("\n  Display types your meter offers (Settings -> display_type uses the letter):")
+        for t in types:
+            print("  " + t)
+        print("  For a CRT use the refresh/CRT type. If an entry mentions CRT, prefer it -"
+              " or set a CRT .ccss file under Settings -> ccss.")
     print("\n  If the TV shows something other than a white box, tell Claude what it shows.")
 
 
@@ -511,6 +578,196 @@ def apply_demo(cfg, old, new):
         for k in new:
             if k in old and new[k] != old[k]:
                 tv.knobs[k] += new[k] - old[k]
+
+
+SMPTE_C = {"red": (0.630, 0.340), "green": (0.310, 0.595), "blue": (0.155, 0.070)}
+
+
+def display_matrix(cfg):
+    """XYZ -> linear R,G,B of this tube: from the primaries in its last report, else SMPTE-C phosphors."""
+    prim = next((r["primaries"] for r in reversed(cfg.get("reports", [])) if r.get("primaries")), None)
+    if prim and all(k in prim for k in ("red", "green", "blue")):
+        cols = [prim["red"], prim["green"], prim["blue"]]
+        src = "measured primaries from the last report"
+    else:
+        # scale SMPTE-C primaries so that R=G=B=1 gives the target white
+        xyz = {k: xyY_to_XYZ(x, y, 1.0) for k, (x, y) in SMPTE_C.items()}
+        M = [[xyz[k][i] for k in ("red", "green", "blue")] for i in range(3)]
+        w = xyY_to_XYZ(WP[0], WP[1], 1.0)
+        sc = lin_solve(M, w)
+        cols = [[xyz[k][i] * sc[j] for i in range(3)] for j, k in enumerate(("red", "green", "blue"))]
+        src = "typical CRT phosphors (run a Full report first for this set's own primaries)"
+    M = [[cols[j][i] for j in range(3)] for i in range(3)]
+    return M, src
+
+
+def screen_chroma(vtg, meter, cfg):
+    """Chroma (saturation) and Phase (hue) for composite / S-video / component inputs, blue-only method."""
+    print("\n== Chroma and Phase (component / composite inputs) ==")
+    print("""  Switch the TV to the input fed by the VTG's component, S-video or composite output
+  (the VTG sends all of them at once). On the VTG front panel pick the SMPTE colour bars.
+  You will hold the meter on 4 bars per round: grey, cyan, magenta and blue.
+  Method: in the blue channel those 4 bars must be equally bright (the classic 'blue-only' check).
+   - all colours brighter/dimmer than grey -> Chroma (saturation) is off
+   - cyan and magenta different            -> Phase (hue) is off (NTSC; PAL sets usually have no Phase)""")
+    vtg.goto_pattern(PAT_BARS)
+    vtg.channels(CH["white"])
+    M, src = display_matrix(cfg)
+    print(f"  Using {src}.")
+    gam = cfg["gamma"]
+    knob = str(cfg.get("chroma", "numbers")).lower().startswith("knob")
+    vals = cfg.setdefault("values", {})
+    if not knob:
+        for k, label in (("chroma", "Chroma (Colour)"), ("phase", "Phase (Hue/Tint)")):
+            if vals.get(k) is None:
+                v = ask(f"  Current {label} value (Enter if the set has none): ").strip()
+                vals[k] = int(v) if re.fullmatch(r"-?\d+", v) else None
+        save_config(cfg)
+    k_c, k_p = cfg.get("chroma_k"), cfg.get("phase_k")
+    prev = None
+    for rnd in range(1, 9):
+        lin = {}
+        for bar_name in ("grey", "cyan", "magenta", "blue"):
+            if hasattr(vtg, "show_bar"):
+                vtg.show_bar(bar_name)
+            else:
+                ask(f"  Put the meter on the {bar_name.upper()} bar (top row), then Enter ")
+            XYZ = meter.read()
+            rgb = lin_solve(M, XYZ) or [0, 0, 0]
+            lin[bar_name] = max(rgb[2], 1e-6)
+        sig = {k: (v / lin["grey"]) ** (1 / gam) for k, v in lin.items()}   # blue signal relative to grey
+        chroma_err = (sum(sig[k] for k in ("cyan", "magenta", "blue")) / 3 - 1) * 100
+        phase_err = (sig["cyan"] - sig["magenta"]) * 100
+        print(f"\n  Round {rnd}: blue channel  grey 100%  cyan {sig['cyan'] * 100:.1f}%  "
+              f"magenta {sig['magenta'] * 100:.1f}%  blue {sig['blue'] * 100:.1f}%")
+        print(f"   Chroma {chroma_err:+.1f}%   {bar(100 + chroma_err, 20)}")
+        print(f"   Phase  {phase_err:+.1f}%   {bar(100 + phase_err, 20)}")
+        if prev and not knob:
+            (pc, pp, pvc, pvp) = prev
+            if vals.get("chroma") is not None and vals["chroma"] != pvc and abs(chroma_err - pc) > 0.3:
+                k_c = (chroma_err - pc) / (vals["chroma"] - pvc)
+                cfg["chroma_k"] = k_c
+            if vals.get("phase") is not None and vals["phase"] != pvp and abs(phase_err - pp) > 0.3:
+                k_p = (phase_err - pp) / (vals["phase"] - pvp)
+                cfg["phase_k"] = k_p
+            save_config(cfg)
+        tol = cfg["tolerance"] * 1.5
+
+        def settled(err, k):    # within tolerance, or closer than half a step can improve
+            return abs(err) <= tol or (not knob and k and abs(err) < abs(k) * 0.6)
+        if settled(chroma_err, k_c) and settled(phase_err, k_p):
+            print("\n  DONE - Chroma and Phase are as correct as this input's controls allow.")
+            break
+        tips, new = [], dict(vals)
+        for key, err, k, name in (("chroma", chroma_err, k_c, "Chroma"), ("phase", phase_err, k_p, "Phase")):
+            if settled(err, k):
+                continue
+            if knob or vals.get(key) is None:
+                if key == "chroma":
+                    tips.append(f"{name}: {'lower' if err > 0 else 'raise'} it ({abs(err):.1f}% off)")
+                else:
+                    tips.append(f"{name}: turn it until cyan and magenta match ({abs(err):.1f}% apart; "
+                                "if it gets worse, turn the other way)")
+                continue
+            step = round(-err / k) if k else (-2 if err > 0 else 2)
+            step = max(-6, min(6, step)) or (-1 if err > 0 else 1)
+            new[key] = vals[key] + step
+            how = f"learned {abs(k):.1f}%/step" if k else "first guess - it learns from this change"
+            tips.append(f"{name} {vals[key]} -> {new[key]} ({step:+d})  ({how})")
+        print("  " + "\n  ".join(tips))
+        if knob:
+            a = ask("  Adjust, then Enter to measure again (q = stop): ").strip().lower()
+            if cfg.get("_demo_tv"):
+                cfg["_demo_tv"].knobs["chroma"] -= chroma_err / 2 * 0.7
+                cfg["_demo_tv"].knobs["phase"] -= phase_err / 3 * 0.7
+        else:
+            a = ask("  Enter = I set these | type what you set, e.g. 'chroma 30 phase -2' | q = stop: ").strip().lower()
+            if a and a != "q":
+                for key, num in re.findall(r"(chroma|phase)\s*=?\s*([+-]?\d+)", a):
+                    new[key] = (vals[key] or 0) + int(num) if num[0] in "+-" else int(num)
+            if a != "q":
+                tv = cfg.get("_demo_tv")
+                if tv:
+                    for key in ("chroma", "phase"):
+                        if new.get(key) is not None and vals.get(key) is not None:
+                            tv.knobs[key] += new[key] - vals[key]
+                prev = (chroma_err, phase_err, vals.get("chroma"), vals.get("phase"))
+                vals.update(new)
+                save_config(cfg)
+        if a == "q":
+            break
+    if hasattr(vtg, "show_bar"):
+        vtg.show(100)
+
+
+def screen_probe(vtg, meter, cfg):
+    """Pretend to be a Minolta CA-100 so a Sony BVM runs its own automatic white balance."""
+    import ca100
+    g = cfg["_global"]
+    if cfg.get("_demo_tv") and not cfg.get("_demo_serial"):
+        print("\n  BVM probe mode needs the real BVM and adapter - not available in demo mode.")
+        return
+    print("\n== BVM probe mode (CA-100 emulation) - EXPERIMENTAL ==")
+    print("""  The laptop answers the BVM as if it were a Minolta CA-100 probe, using the ColorMunki.
+  Cable (USB-serial adapter DB9 -> BVM OPTION Mini-DIN 8, from Sony's manual):
+     DB9 pin 2 (RXD) <- DIN pin 6 (TXD)      DB9 pin 3 (TXD) -> DIN pin 8 (RXD)
+     DB9 pin 5 (GND) -- DIN pin 4 (GND)      DB9 pin 8 (CTS) <- DIN pin 3 (RTS)
+     DIN pin 7 is +5 V: leave it UNCONNECTED.
+  On the BVM: COLOR TEMP ADJ -> PROBE -> PROBE: CA-100, set X/Y (or LOAD REF VALUE D65/D93),
+  LOW LIGHT / HIGH LIGHT, put the ColorMunki on the screen centre, then START.
+  Everything the BVM sends is logged; press Enter here to stop.""")
+    if not g.get("probe_port"):
+        g["probe_port"] = ask("  COM port of the adapter on the BVM (e.g. COM4): ").strip()
+        save_global(g)
+    if g["probe_port"] and g["probe_port"] == g.get("port") and not isinstance(vtg, NoVTG):
+        print("  That port is the VTG's. Use a second adapter, or restart without the VTG (w at startup).")
+        return
+    log_path = os.path.join(HERE, f"probe-log-{datetime.now():%Y%m%d-%H%M%S}.txt")
+    try:
+        emu = ca100.CA100Emulator(g["probe_port"], meter, baud=int(g.get("probe_baud") or 9600),
+                                  prefix=str(g.get("probe_prefix", "yes")).lower().startswith("y"),
+                                  log_path=log_path, demo_serial=cfg.get("_demo_serial"))
+    except Exception as e:
+        raise RuntimeError(f"Could not open {g['probe_port']}: {e}")
+    emu.run(stop_check=lambda: key_pressed() or cfg.get("_demo_stop", lambda: False)())
+    print(f"\n  Stopped. Received {emu.stats['rx']} commands, sent {emu.stats['tx']} readings, "
+          f"{emu.stats['unknown']} unknown commands.\n  Log: {log_path}")
+    if emu.stats["rx"] == 0:
+        print("  The BVM sent nothing: check the cable (TX/RX swapped?), the port, and that PROBE is set to CA-100.")
+
+
+def screen_warmup(vtg, meter, cfg):
+    """Measure white once a minute until it stops drifting."""
+    print("\n== Warm-up monitor ==")
+    print("  Measures the white box once a minute. 'Stable' = brightness within 0.5% and colour within\n"
+          "  0.001 x/y over the last 5 minutes. Press Enter to stop early.")
+    vtg.show(100)
+    hist, t0 = [], time.time()
+    while True:
+        XYZ = meter.read()
+        x, y = xyz_to_xy(*XYZ)
+        hist.append((time.time() - t0, XYZ[1], x, y))
+        recent = [h for h in hist if h[0] >= hist[-1][0] - 300]
+        msg = "measuring..."
+        if hist[-1][0] >= 300 and len(recent) >= 4:
+            dY = (max(h[1] for h in recent) - min(h[1] for h in recent)) / max(XYZ[1], 1e-6) * 100
+            dxy = max(max(h[2] for h in recent) - min(h[2] for h in recent),
+                      max(h[3] for h in recent) - min(h[3] for h in recent))
+            msg = f"drift last 5 min: {dY:.1f}% / {dxy:.4f}"
+            if dY <= 0.5 and dxy <= 0.001:
+                print(f"  {hist[-1][0] / 60:5.1f} min  Y {XYZ[1]:7.2f}  x {x:.4f} y {y:.4f}   {msg}")
+                print("\n  STABLE - the set is warmed up. Start calibrating.")
+                return
+        print(f"  {hist[-1][0] / 60:5.1f} min  Y {XYZ[1]:7.2f}  x {x:.4f} y {y:.4f}   {msg}")
+        end = time.time() + (2 if cfg.get("_demo_tv") else 60)
+        while time.time() < end:
+            if key_pressed():
+                print("  stopped.")
+                return
+            time.sleep(0.2)
+        if cfg.get("_demo_tv") and len(hist) >= 8:
+            print("  (demo: stopping after 8 readings)")
+            return
 
 
 def screen_white(vtg, meter, cfg):
@@ -763,12 +1020,14 @@ def screen_report(vtg, meter, cfg):
     lines += ["", "WHAT TO DO NEXT:"] + ["  - " + t for t in tips] if tips else ["", "WHAT TO DO NEXT: nothing - this is well calibrated."]
 
     lines += ["", " Colour     Y cd/m2   x       y       Rec.709 x/y      distance"]
+    prim = {}
     for colour in ("red", "green", "blue", "cyan", "magenta", "yellow"):
         vtg.show(100, colour)
         XYZ = meter.read()
         x, y = xyz_to_xy(*XYZ)
         tx, ty = REC709[colour]
         lines.append(f" {colour:8s} {XYZ[1]:9.2f}   {x:.4f}  {y:.4f}  {tx:.3f}/{ty:.3f}     {math.hypot(x - tx, y - ty):.4f}")
+        prim[colour] = [round(v, 5) for v in XYZ]
         rows.append((colour, XYZ[1], "", "", "", "", "", x, y))
     lines.append("\n(Primary colours depend on the CRT phosphors and can't be adjusted - they are for information.)")
     vtg.show(100)
@@ -776,7 +1035,8 @@ def screen_report(vtg, meter, cfg):
     shadow_all = [r[2] for r in rows if isinstance(r[0], int) and 10 <= r[0] <= 90]
     summary = {"date": datetime.now().strftime("%Y-%m-%d %H:%M"), "white": round(Yw, 2), "black": round(Yb, 4),
                "avg_de": round(sum(errors) / len(errors), 2), "worst_de": round(max(errors), 2),
-               "gamma": round(sum(shadow_all) / len(shadow_all), 3)}
+               "gamma": round(sum(shadow_all) / len(shadow_all), 3), "primaries": prim,
+               "greys": {str(p): [round(v, 5) for v in data[p]] for p in sorted(data)}}
     history = cfg.setdefault("reports", [])
     if history and history[-1].get("white"):
         prev = history[-1]
@@ -794,7 +1054,7 @@ def screen_report(vtg, meter, cfg):
     lines.insert(0, f"TV: {cfg['name']}   target white {cfg['white_point']}")
     text = "\n".join(lines)
     print("\n" + text)
-    stamp = datetime.now().strftime("%Y%m%d-%H%M")
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
     rdir = os.path.join(PROFILES_DIR, cfg["_slug"], "reports")
     os.makedirs(rdir, exist_ok=True)
     path = os.path.join(rdir, f"report-{stamp}")
@@ -804,7 +1064,16 @@ def screen_report(vtg, meter, cfg):
         f.write("level,Y,gamma,R%,G%,B%,dE2000,x,y\n")
         for row in rows:
             f.write(",".join(f"{v:.4f}" if isinstance(v, float) else str(v) for v in row) + "\n")
-    print(f"\n  Saved {path}.txt and .csv")
+    try:
+        import report_html
+        with open(path + ".html", "w", encoding="utf-8") as f:
+            f.write(report_html.build(cfg, rows, summary, tips, cfg.get("reports", []), WP, REC709))
+        print(f"\n  Saved {path}.txt, .csv and .html")
+        if not cfg.get("_demo_tv"):
+            import webbrowser
+            webbrowser.open("file:///" + os.path.abspath(path + ".html").replace("\\", "/"))
+    except Exception as e:  # the text report is already saved; never lose it over a chart problem
+        print(f"\n  Saved {path}.txt and .csv (HTML report failed: {e})")
 
 
 # ----------------------------------------------------------------- knob mode (pots without numbers)
@@ -921,13 +1190,15 @@ def screen_balance_any(vtg, meter, cfg):
 
 PROFILES_DIR = os.path.join(HERE, "profiles")
 GLOBAL_FILE = os.path.join(HERE, "vtgcal.json")
-GLOBAL_DEFAULTS = {"port": "", "spotread": "", "display_type": "r", "last_profile": ""}
+GLOBAL_DEFAULTS = {"port": "", "spotread": "", "display_type": "r", "last_profile": "",
+                   "probe_port": "", "probe_baud": "9600", "probe_prefix": "yes"}
 
 PROFILE_DEFAULTS = {
     "name": "", "white_point": "D65", "gamma": 2.4, "white_target": 100.0,
     "low_level": 30, "high_level": 80, "tolerance": 1.0,
     "controls": "numbers", "adjust": "rc,bc,rd,bd", "names": {}, "limits": "",
     "contrast": "numbers", "sync": "RGBS", "vtg_rate": "480i 60 Hz", "notes": "",
+    "ccss": "", "chroma": "numbers",
 }
 PROFILE_HELP = {
     "name": "name shown in the list",
@@ -946,6 +1217,8 @@ PROFILE_HELP = {
     "sync": "VTG sync type: RGBS, RGBHV, RGsB",
     "vtg_rate": "reminder of which VTG rate to pick on its front panel",
     "notes": "anything: input used, service menu code, cable...",
+    "ccss": "path to a CRT spectral correction file (.ccss) for the ColorMunki, empty = none",
+    "chroma": "Chroma/Phase controls: numbers or knob",
 }
 TEMPLATES = [
     ("Bang & Olufsen BeoVision 3-28 (from its service manual)",
@@ -1143,7 +1416,10 @@ def screen_settings(prof, g):
     set_white_point(prof)
     print("\n  Laptop settings:")
     for k, help_ in (("port", "COM port of the USB-serial adapter"), ("spotread", "path to spotread.exe"),
-                     ("display_type", "spotread -y letter for the ColorMunki (r = CRT/refresh)")):
+                     ("display_type", "spotread -y letter for the ColorMunki (r = CRT/refresh)"),
+                     ("probe_port", "COM port of the adapter wired to the BVM's OPTION connector (BVM probe mode)"),
+                     ("probe_baud", "baud rate set for the CA-100 in the BVM (9600 per Sony's manual)"),
+                     ("probe_prefix", "start each reading with 'P1 ' like a CA-100Plus (yes/no)")):
         v = ask(f"  {k} - {help_}\n    [{g[k]}]: ").strip()
         if v:
             g[k] = v
@@ -1235,8 +1511,12 @@ def main():
             except Exception as e:  # serial.SerialException and friends
                 print(f"  Could not open {g['port']}: {e}")
                 g["port"] = ""
-                if ask("  Pick the port again? (Y/n): ").strip().lower() == "n":
+                a = ask("  Pick the port again (Enter), continue WITHOUT the VTG (w, e.g. for BVM probe mode), or quit (q)? ")
+                if a.strip().lower() == "q":
                     return
+                if a.strip().lower() == "w":
+                    vtg = NoVTG()
+                    break
         meter = Meter(find_spotread(g), g["display_type"])
         tv = None
 
@@ -1249,9 +1529,12 @@ def main():
     if not prof:
         return
 
-    menu = [("Test connection", screen_test), ("Step 1: Black level (Brightness)", screen_black),
+    menu = [("Test connection", screen_test), ("Warm-up monitor (wait until the tube is stable)", screen_warmup),
+            ("Step 1: Black level (Brightness)", screen_black),
             ("Step 2: Peak white (Contrast)", screen_white_any), ("Step 3: White balance", screen_balance_any),
-            ("Full measurement + report", screen_report)]
+            ("Full measurement + report", screen_report),
+            ("Chroma / Phase for component and composite inputs", screen_chroma),
+            ("BVM probe mode: let a Sony BVM calibrate itself (experimental)", screen_probe)]
     while True:
         print(f"\n==== VTG Calibrator ====   TV: {prof['name']}")
         for i, (name, _) in enumerate(menu, 1):
@@ -1271,6 +1554,8 @@ def main():
             continue
         if choice.isdigit() and 1 <= int(choice) <= len(menu):
             prof["_demo_tv"] = tv
+            prof["_global"] = g
+            meter.ccss = prof.get("ccss", "")
             try:
                 menu[int(choice) - 1][1](vtg, meter, prof)
             except (VTGError, RuntimeError) as e:

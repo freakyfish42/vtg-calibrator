@@ -54,6 +54,24 @@ ORDER
                          "o" shows the original values if you want to go back.
   5. Full report       - saved in the reports folder, ends with WHAT TO DO NEXT.
 
+MORE TOOLS (menu)
+  Warm-up monitor  - measures white every minute and says when the tube is stable.
+  Chroma / Phase   - for component / S-video / composite inputs: hold the meter on
+                     the grey, cyan, magenta and blue SMPTE bars; it tells you the
+                     Chroma and Phase settings ("blue-only" method, measured).
+  BVM probe mode   - EXPERIMENTAL. The laptop pretends to be a Minolta CA-100 probe
+                     so a Sony BVM-D runs its own automatic white balance with the
+                     ColorMunki. Needs a USB-serial adapter wired to the BVM's
+                     OPTION connector (pinout shown in the program; leave pin 7
+                     +5 V unconnected). Every byte the BVM sends is logged to
+                     probe-log-*.txt - send that file to Claude if it doesn't work.
+  HTML report      - every Full report also saves an .html with charts and opens it.
+
+CRT ACCURACY
+  "Test connection" lists the display types your ColorMunki offers. Use the CRT /
+  refresh one. If you have a CRT .ccss correction file, set it per TV under
+  Settings -> ccss.
+
 Write down the original service menu values before you change anything.
 Settings (menu "s") are per profile: white point, gamma, white_target, the two
 grey levels used for white balance, tolerance, which controls you adjust, their

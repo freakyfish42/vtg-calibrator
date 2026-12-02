@@ -1,0 +1,225 @@
+"""Pretend to be a Minolta CA-100 colour analyzer, so a Sony BVM can run its own automatic
+white balance (COLOR TEMP ADJ -> PROBE -> CA-100) using the ColorMunki's readings.
+
+Protocol (from the Konica Minolta CA-100Plus manual, "CA-100 compatible" mode):
+  * RS-232C, 7 data bits, EVEN parity, 2 stop bits, 9600 baud (factory setting)
+  * host commands end with CR, LF or CR+LF; several may be joined with '&'
+  * F1 / F0 remote on/off, I zero-cal, M0 xyLv / M1 TduvLv, S0-S3 sync, H1/H0 hold,
+    Z status, K memory recall, U/A/C/N/O/P/L/J/E/R/G/B/W settings
+  * in remote mode the instrument sends a line after EVERY measurement, ending in CR:
+      xyLv:    "P1 310;330; 150"      (x, y = 3 decimals without "0.", Lv 4 chars)
+      TduvLv:  "P1  6500; 005; 150"
+  * it only sends while the host holds CTS active (the BVM's RTS on the cable)
+Everything the BVM sends is logged, so if Sony's firmware expects something different
+the log shows exactly what to change.
+"""
+import math
+import threading
+import time
+from datetime import datetime
+
+
+def cct_duv(x, y):
+    """Correlated colour temperature (McCamy) and Duv (distance to the Planckian locus in CIE 1960 uv)."""
+    n = (x - 0.3320) / (0.1858 - y)
+    T = 449 * n ** 3 + 3525 * n ** 2 + 6823.3 * n + 5520.33
+    d = -2 * x + 12 * y + 3
+    u, v = 4 * x / d, 6 * y / d
+    up = (0.860117757 + 1.54118254e-4 * T + 1.28641212e-7 * T * T) / (1 + 8.42420235e-4 * T + 7.08145163e-7 * T * T)
+    vp = (0.317398726 + 4.22806245e-5 * T + 4.20481691e-8 * T * T) / (1 - 2.89741816e-5 * T + 1.61456053e-7 * T * T)
+    duv = math.hypot(u - up, v - vp) * (1 if v > vp else -1)
+    return T, duv
+
+
+def fmt_lv(lv):
+    """Luminance in at most 4 characters, right-aligned like the CA-100 (e.g. ' 120', '15.0', '2.70')."""
+    lv = max(0.0, lv)
+    if lv >= 999.5:
+        return " 999"
+    if lv >= 99.95:
+        return f"{lv:4.0f}"
+    if lv >= 9.995:
+        return f"{lv:4.1f}"
+    return f"{lv:4.2f}"
+
+
+def fmt_measurement(XYZ, mode, prefix=True):
+    X, Y, Z = XYZ
+    s = X + Y + Z
+    x, y = (X / s, Y / s) if s > 0 else (0.0, 0.0)
+    head = "P1 " if prefix else ""
+    if mode == 1:
+        T, duv = cct_duv(x, y)
+        d = round(abs(duv) * 1000)
+        return f"{head}{min(99999, max(0, round(T))):5d};{'-' if duv < 0 else ' '}{d:03d};{fmt_lv(Y)}"
+    return f"{head}{min(999, round(x * 1000)):03d};{min(999, round(y * 1000)):03d};{fmt_lv(Y)}"
+
+
+class CA100Emulator:
+    def __init__(self, port, meter, baud=9600, prefix=True, log_path=None, echo=print, demo_serial=None):
+        if demo_serial is not None:
+            self.ser = demo_serial
+        else:
+            import serial
+            self.ser = serial.Serial(port, baud, bytesize=serial.SEVENBITS, parity=serial.PARITY_EVEN,
+                                     stopbits=serial.STOPBITS_TWO, timeout=0.1)
+        self.meter, self.prefix, self.echo = meter, prefix, echo
+        self.log = open(log_path, "a", encoding="utf-8") if log_path else None
+        self.remote = False
+        self.mode = 0             # 0 xyLv, 1 TduvLv
+        self.hold = False
+        self.zero_done = False
+        self.sync = "UNIV"
+        self.channel, self.idname = 0, "VTGCAL"
+        self.target = {}          # channel -> (x, y, Lv) from U
+        self.last = None
+        self.cts_seen = False
+        self.running = False
+        self.lock = threading.Lock()
+        self.stats = {"rx": 0, "tx": 0, "unknown": 0}
+
+    # ------------------------------------------------------------- logging
+    def _log(self, kind, text):
+        line = f"{datetime.now():%H:%M:%S.%f}"[:-3] + f"  {kind:3s} {text}"
+        if self.log:
+            self.log.write(line + "\n")
+            self.log.flush()
+        self.echo("  " + line)
+
+    # ------------------------------------------------------------- output
+    def _cts(self):
+        try:
+            c = bool(self.ser.cts)
+        except Exception:
+            return True
+        self.cts_seen = self.cts_seen or c
+        return c
+
+    def send(self, text):
+        # the real instrument only talks while the host holds CTS; if CTS was never seen high
+        # (cable without the RTS wire), send anyway
+        deadline = time.time() + 0.5
+        while not self._cts() and self.cts_seen and time.time() < deadline:
+            time.sleep(0.01)
+        if self.cts_seen and not self._cts():
+            self._log("--", f"host not ready (CTS low), dropped: {text}")
+            return
+        with self.lock:
+            self.ser.write((text + "\r").encode("ascii"))
+        self.stats["tx"] += 1
+        self._log("TX", text)
+
+    def status_string(self):
+        mode = {0: "MODE:xyY     ", 1: "MODE:TduvY   "}.get(self.mode, "MODE:xyY     ")
+        sync = f"SYNC:{self.sync:<4s}   "[:12]
+        ch = f"CH{self.channel:02d}[{self.idname[:10]:<10s}]   "[:19]
+        rng = "RANGE xy: 10%  Y: 10%   "[:24]
+        lumi = "LUMI.:cd/m*m   "[:15]
+        disp = "DISP-P:1   "[:11]
+        out = "OUT-P:1        "[:14]
+        return mode + sync + ch + rng + lumi + disp + out
+
+    # ------------------------------------------------------------- input
+    def handle(self, cmd):
+        c = cmd.strip()
+        if not c:
+            return
+        self.stats["rx"] += 1
+        self._log("RX", c)
+        op, arg = c[0].upper(), c[1:].strip()
+        if op == "F":
+            self.remote = arg.startswith("1")
+        elif op == "I":
+            self._log("--", "zero calibration requested (the ColorMunki needs none) - done")
+            self.zero_done = True
+        elif op == "M":
+            if arg[:1] in ("0", "1"):
+                self.mode = int(arg[:1])
+            else:
+                self._log("!!", f"display mode {c} (analyzer/RGB) is not emulated - staying in xyLv")
+        elif op == "S":
+            self.sync = {"0": "NTSC", "1": "PAL", "2": "EXT", "3": "UNIV"}.get(arg[:1], self.sync)
+        elif op == "H":
+            self.hold = arg.startswith("1")
+            if self.hold and self.last:
+                self.send(fmt_measurement(self.last, self.mode, self.prefix))
+        elif op == "Z":
+            self.send(self.status_string())
+        elif op == "K":
+            chn = int(arg[:2]) if arg[:2].isdigit() else self.channel
+            x, y, lv = self.target.get(chn, (0.313, 0.329, 100.0))
+            self.send(f"CH{chn:02d} P1{'0' * 8}{'0' * 8} {round(x * 1000):03d};{round(y * 1000):03d};{fmt_lv(lv)}")
+        elif op == "U":
+            try:
+                body = arg.strip("[] ")
+                xs, ys, ls = body.split(":")
+                val = lambda t: float(t) / 1000 if "." not in t else float(t)
+                self.target[self.channel] = (val(xs), val(ys), float(ls))
+            except ValueError:
+                self._log("!!", f"could not read target in {c}")
+        elif op == "C":
+            if arg[:2].isdigit():
+                self.channel = int(arg[:2])
+        elif op == "N":
+            if "[" in arg:
+                self.idname = arg.split("[", 1)[1].split("]", 1)[0]
+        elif op in "AOPLJERGBW":
+            pass          # accepted, nothing to do for an emulated probe
+        else:
+            self.stats["unknown"] += 1
+            self._log("??", f"unknown command {c!r} - please send this log to Claude")
+
+    def _reader(self):
+        buf = b""
+        while self.running:
+            try:
+                data = self.ser.read(64)
+            except Exception as e:
+                self._log("!!", f"serial read error: {e}")
+                time.sleep(0.5)
+                continue
+            if not data:
+                continue
+            buf += data
+            while True:
+                idx = [i for i in (buf.find(b"\r"), buf.find(b"\n")) if i >= 0]
+                if not idx:
+                    break
+                i = min(idx)
+                line, buf = buf[:i], buf[i + 1:]
+                text = line.decode("ascii", "replace")
+                if not text.strip():
+                    continue
+                for part in text.split("&"):
+                    self.handle(part)
+            if len(buf) > 300:
+                self._log("!!", f"garbage without line end: {buf[:60]!r}")
+                buf = b""
+
+    # ------------------------------------------------------------- main loop
+    def run(self, stop_check, always_stream=False):
+        """Measure continuously; send each fresh reading while in remote mode. stop_check() -> True ends."""
+        self.running = True
+        t = threading.Thread(target=self._reader, daemon=True)
+        t.start()
+        self._log("--", "CA-100 emulator running: 7E2, waiting for the BVM (F1 = remote on)")
+        try:
+            while not stop_check():
+                try:
+                    XYZ = self.meter.read()
+                except Exception as e:
+                    self._log("!!", f"meter: {e}")
+                    time.sleep(1)
+                    continue
+                self.last = XYZ
+                if (self.remote or always_stream) and not self.hold:
+                    self.send(fmt_measurement(XYZ, self.mode, self.prefix))
+                else:
+                    s = sum(XYZ) or 1
+                    self.echo(f"  (reading x {XYZ[0] / s:.3f} y {XYZ[1] / s:.3f} Lv {XYZ[1]:.2f} - "
+                              f"{'hold' if self.hold else 'not sent: BVM has not sent F1 yet'})")
+        finally:
+            self.running = False
+            t.join(timeout=1)
+            if self.log:
+                self.log.close()
