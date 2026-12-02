@@ -13,8 +13,8 @@ ONE-TIME SETUP (Windows laptop)
 HOOKUP
 - VTG RGB output -> SCART on the TV (as you do now). On the VTG front panel pick
   the 480i / 60 Hz video rate ("NTSC" or "NTSC 0 IRE (JPN)").
-- USB-serial adapter -> VTG RS-232 port. If "Test connection" gets no answer,
-  you need a null-modem adapter/cable (swaps pins 2 and 3).
+- USB-serial adapter -> VTG RS-232 port, directly or with a normal straight-through
+  DB9 extension (the VTG transmits on pin 2, so no null-modem is needed).
 - ColorMunki -> laptop USB, hanging on the middle of the screen.
 - CLOSE HCFR first - only one program can use the meter at a time.
 
