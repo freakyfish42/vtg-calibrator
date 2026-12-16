@@ -154,6 +154,7 @@ class CA100Emulator:
         op, arg = c[0].upper(), c[1:].strip()
         if op == "F":
             self.remote = arg.startswith("1")
+            self.acc = self.acc[-1:]     # the BVM puts up its own patch at START: no trend across that
         elif op == "I":
             self._log("--", "zero calibration requested (the ColorMunki needs none) - done")
             self.zero_done = True
@@ -236,7 +237,7 @@ class CA100Emulator:
             self.last, self.last_time = XYZ, now
             self.readings += 1
             prev = self.acc[-1] if self.acc else None
-            jump = prev is not None and (Y > 2 * prev[3] + 0.05 or Y < 0.5 * prev[3] - 0.05)
+            jump = prev is not None and abs(Y - prev[3]) > 0.3 * max(Y, prev[3]) + 0.05
             if jump and not self.skipped:
                 # the patch changed while the meter was integrating: a mix of two patches, not sent
                 self.skipped = True
@@ -255,8 +256,12 @@ class CA100Emulator:
         if self.lead <= 0 or len(self.acc) < 2:
             return from_xyY(x1, y1, Y1)
         t0, x0, y0, Y0 = self.acc[0]
-        k = min(2.0, (now - t1 + self.lead) / max(0.3, t1 - t0))
-        return from_xyY(x1 + k * (x1 - x0), y1 + k * (y1 - y0), max(0.0, Y1 + k * (Y1 - Y0)))
+        if abs(Y1 - Y0) > 0.15 * max(Y1, Y0) + 0.02 or t1 - t0 > 4:
+            return from_xyY(x1, y1, Y1)          # not the same patch: no trend to follow
+        k = (min(now - t1, 1.0) + self.lead) / max(0.3, t1 - t0)
+        lim = lambda d, m: max(-m, min(m, d))    # a prediction never strays far from what was measured
+        return from_xyY(x1 + lim(k * (x1 - x0), 0.01), y1 + lim(k * (y1 - y0), 0.01),
+                        Y1 + lim(k * (Y1 - Y0), 0.2 * Y1))
 
     def run(self, stop_check, always_stream=False, repeat=0.5):
         """Send a line for each fresh reading while in remote mode and every `repeat` seconds in between
