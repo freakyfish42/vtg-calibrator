@@ -824,7 +824,7 @@ def screen_probe(vtg, meter, cfg):
   Cable (USB-serial adapter DB9 -> BVM OPTION Mini-DIN 8, from Sony's manual):
      DB9 pin 2 (RXD) <- DIN pin 6 (TXD)      DB9 pin 3 (TXD) -> DIN pin 8 (RXD)
      DB9 pin 5 (GND) -- DIN pin 4 (GND)      DB9 pin 8 (CTS) <- DIN pin 3 (RTS)
-     DIN pin 7 is +5 V: leave it UNCONNECTED.
+     DIN pin 7 is +5 V: leave it UNCONNECTED.  Full guide and tests: docs/bvm-option-cable.md
   On the BVM: COLOR TEMP ADJ -> PROBE -> PROBE: CA-100, set X/Y (or LOAD REF VALUE D65/D93),
   LOW LIGHT / HIGH LIGHT, put the ColorMunki on the screen centre, then START.
   Everything the BVM sends is logged; press Enter here to stop.""")
