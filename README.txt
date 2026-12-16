@@ -66,6 +66,18 @@ MORE TOOLS (menu)
                      +5 V unconnected). Every byte the BVM sends is logged to
                      probe-log-*.txt - send that file to Claude if it doesn't work.
   HTML report      - every Full report also saves an .html with charts and opens it.
+  Automatic white balance - EXPERIMENTAL. The same rounds as Step 3, but instead of
+                     you typing the values, it sends the gain/bias changes to the set
+                     through its service/remote port and measures again until it is in
+                     tolerance, then checks the whole greyscale (dE, gamma, white point,
+                     cd/m2) against the profile's targets.
+                     DRY RUN (the default) only logs what it would send. SERIAL needs the
+                     set's command format in Settings -> service_cmd (e.g. {code}={value}\r)
+                     and service_codes (e.g. rd:RGAIN,bd:BGAIN); the BVM's own format is not
+                     known yet. Safety: limits, max_change (never further than this from
+                     the original values), max_rounds, and it stops if the error grows twice
+                     in a row or stops shrinking. Every command is logged to service-log-*.txt.
+                     python vtgcal.py --auto-sim   runs it once on a simulated BVM.
 
 CRT ACCURACY
   Meter correction from phosphors (menu): measures full red, green and blue and
@@ -81,3 +93,7 @@ Settings (menu "s") are per profile: white point, gamma, white_target, the two
 grey levels used for white balance, tolerance, which controls you adjust, their
 names and limits. Laptop settings (COM port, spotread, display_type r = CRT
 mode) are shared by all profiles.
+
+TESTS
+  pip install pytest
+  python -m pytest tests
