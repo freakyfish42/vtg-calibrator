@@ -95,7 +95,7 @@ class CA100Emulator:
         self.cts_seen = self.cts_seen or c
         return c
 
-    def send(self, text):
+    def send(self, text, note=""):
         # the real instrument only talks while the host holds CTS; if CTS was never seen high
         # (cable without the RTS wire), send anyway
         deadline = time.time() + 0.5
@@ -107,7 +107,7 @@ class CA100Emulator:
         with self.lock:
             self.ser.write((text + "\r").encode("ascii"))
         self.stats["tx"] += 1
-        self._log("TX", text)
+        self._log("TX", text + note)
 
     def status_string(self):
         mode = {0: "MODE:xyY     ", 1: "MODE:TduvY   "}.get(self.mode, "MODE:xyY     ")
@@ -197,29 +197,52 @@ class CA100Emulator:
                 buf = b""
 
     # ------------------------------------------------------------- main loop
-    def run(self, stop_check, always_stream=False):
-        """Measure continuously; send each fresh reading while in remote mode. stop_check() -> True ends."""
+    def _meter_loop(self):
+        """Measure continuously in the background; spotread takes seconds per reading, the BVM waits ~2 s."""
+        while self.running:
+            try:
+                XYZ = self.meter.read()
+            except Exception as e:
+                self._log("!!", f"meter: {e}")
+                time.sleep(1)
+                continue
+            self.last, self.last_time, self.fresh = XYZ, time.time(), True
+            self.readings += 1
+
+    def run(self, stop_check, always_stream=False, repeat=0.5):
+        """Send each fresh reading while in remote mode, and repeat the latest one every `repeat` seconds
+        in between (a real CA-100 sends several readings a second; the BVM gives up after about 2 s of
+        silence). stop_check() -> True ends."""
         self.running = True
-        t = threading.Thread(target=self._reader, daemon=True)
-        t.start()
+        self.last_time, self.fresh, self.readings = 0.0, False, 0
+        threads = [threading.Thread(target=self._reader, daemon=True),
+                   threading.Thread(target=self._meter_loop, daemon=True)]
+        for t in threads:
+            t.start()
         self._log("--", "CA-100 emulator running: 7E2, waiting for the BVM (F1 = remote on)")
+        last_send, last_note = 0.0, 0.0
         try:
             while not stop_check():
-                try:
-                    XYZ = self.meter.read()
-                except Exception as e:
-                    self._log("!!", f"meter: {e}")
-                    time.sleep(1)
+                time.sleep(0.02)
+                now = time.time()
+                if self.last is None:
                     continue
-                self.last = XYZ
                 if (self.remote or always_stream) and not self.hold:
-                    self.send(fmt_measurement(XYZ, self.mode, self.prefix))
-                else:
+                    if self.fresh or now - last_send >= repeat:
+                        age = now - self.last_time
+                        tag = "" if self.fresh else f"   (repeat, reading is {age:.1f} s old)"
+                        self.fresh = False
+                        self.send(fmt_measurement(self.last, self.mode, self.prefix), note=tag)
+                        last_send = time.time()
+                elif self.fresh and now - last_note >= 5:
+                    self.fresh, last_note = False, now
+                    XYZ = self.last
                     s = sum(XYZ) or 1
                     self.echo(f"  (reading x {XYZ[0] / s:.3f} y {XYZ[1] / s:.3f} Lv {XYZ[1]:.2f} - "
                               f"{'hold' if self.hold else 'not sent: BVM has not sent F1 yet'})")
         finally:
             self.running = False
-            t.join(timeout=1)
+            for t in threads:
+                t.join(timeout=1)
             if self.log:
                 self.log.close()
