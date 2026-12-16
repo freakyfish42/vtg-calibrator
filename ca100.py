@@ -69,7 +69,7 @@ def from_xyY(x, y, Y):
 
 class CA100Emulator:
     def __init__(self, port, meter, baud=9600, prefix=True, log_path=None, echo=print, demo_serial=None,
-                 digits=3, lead=0.75, holdback=False, dark_mean=3):
+                 digits=3, lead=0.75, holdback=False, dark_mean=1):
         if demo_serial is not None:
             self.ser = demo_serial
         else:
@@ -79,7 +79,7 @@ class CA100Emulator:
         self.meter, self.prefix, self.echo = meter, prefix, echo
         self.digits = digits      # the BVM-D14H5J wants the manual's format: "P1 " + 3 digits
         self.holdback = holdback  # True: do not send the first reading after a patch change (the BVM quits: too slow)
-        self.dark_mean = dark_mean  # below 1 cd/m2 send the mean of this many readings (the meter is noisy there)
+        self.dark_mean = dark_mean  # >1: below 1 cd/m2 send the mean of this many readings (made the BVM hunt in circles: keep 1)
         self.lead = lead          # seconds to predict ahead from the last two readings (0 = off)
         self.log = open(log_path, "a", encoding="utf-8") if log_path else None
         self.remote = False
