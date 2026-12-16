@@ -7,18 +7,11 @@ Protocol (from the Konica Minolta CA-100Plus manual, "CA-100 compatible" mode):
   * F1 / F0 remote on/off, I zero-cal, M0 xyLv / M1 TduvLv, S0-S3 sync, H1/H0 hold,
     Z status, K memory recall, U/A/C/N/O/P/L/J/E/R/G/B/W settings
   * in remote mode the instrument sends a line after EVERY measurement, ending in CR:
-      xyLv:    "3127;3290; 150"       (x, y = 4 decimals without "0.", Lv 4 chars)
-      TduvLv:  " 6500; 005; 150"
-    The CA-100Plus manual shows "P1 310;330; 150". A real BVM-D14H5J rejects the "P1 " (prefix=False)
-    and reads 3-digit x, y as 0.0310, so it adds red until REGISTER LIMIT (digits=4).
-
-Seen on a real BVM-D14H5J (COLOR TEMP ADJ -> PROBE -> CA-100 -> START):
-  * it needs a synced input picture, else "SIGNAL UNSTABLE"; it measures THAT picture (feed 100 IRE
-    white for HIGH LIGHT, 20 IRE for LOW LIGHT), it does not make its own patches
-  * it sends CR, then "F1&M0&H0" CR, wants a reading within about 2 s, and ends with "F0"
-  * it only sends while the host holds CTS active (the BVM's RTS on the cable)
-Everything the BVM sends is logged, so if Sony's firmware expects something different
-the log shows exactly what to change.
+      xyLv:    "P1 313;329; 150"      (x, y = 3 decimals without "0.", Lv 4 chars)
+      TduvLv:  "P1  6500; 005; 150"
+    Confirmed on a real BVM-D14H5J: it needs exactly this (prefix=True, digits=3) and a synced input
+    signal. Without the "P1 " it misreads the numbers and drives red (3 digits) or blue (4 digits)
+    to REGISTER LIMIT.
 """
 import math
 import threading
@@ -50,7 +43,7 @@ def fmt_lv(lv):
     return f"{lv:4.2f}"
 
 
-def fmt_measurement(XYZ, mode, prefix=False, digits=4):
+def fmt_measurement(XYZ, mode, prefix=True, digits=3):
     X, Y, Z = XYZ
     s = X + Y + Z
     x, y = (X / s, Y / s) if s > 0 else (0.0, 0.0)
@@ -75,8 +68,8 @@ def from_xyY(x, y, Y):
 
 
 class CA100Emulator:
-    def __init__(self, port, meter, baud=9600, prefix=False, log_path=None, echo=print, demo_serial=None,
-                 digits=4, lead=0.75, holdback=False):
+    def __init__(self, port, meter, baud=9600, prefix=True, log_path=None, echo=print, demo_serial=None,
+                 digits=3, lead=0.75, holdback=False, dark_mean=3):
         if demo_serial is not None:
             self.ser = demo_serial
         else:
@@ -84,8 +77,9 @@ class CA100Emulator:
             self.ser = serial.Serial(port, baud, bytesize=serial.SEVENBITS, parity=serial.PARITY_EVEN,
                                      stopbits=serial.STOPBITS_TWO, timeout=0.1)
         self.meter, self.prefix, self.echo = meter, prefix, echo
-        self.digits = digits      # the BVM-D14H5J wants x, y as 4 digits; 3 digits read as 0.0313 -> it adds red
+        self.digits = digits      # the BVM-D14H5J wants the manual's format: "P1 " + 3 digits
         self.holdback = holdback  # True: do not send the first reading after a patch change (the BVM quits: too slow)
+        self.dark_mean = dark_mean  # below 1 cd/m2 send the mean of this many readings (the meter is noisy there)
         self.lead = lead          # seconds to predict ahead from the last two readings (0 = off)
         self.log = open(log_path, "a", encoding="utf-8") if log_path else None
         self.remote = False
@@ -155,7 +149,7 @@ class CA100Emulator:
         op, arg = c[0].upper(), c[1:].strip()
         if op == "F":
             self.remote = arg.startswith("1")
-            self.acc = self.acc[-1:]     # the BVM puts up its own patch at START: no trend across that
+            self.acc, self.hist = self.acc[-1:], self.hist[-1:]     # the BVM puts up its own patch at START: no trend across that
         elif op == "I":
             self._log("--", "zero calibration requested (the ColorMunki needs none) - done")
             self.zero_done = True
@@ -247,15 +241,19 @@ class CA100Emulator:
             if jump or self.skipped:
                 if jump:
                     self._log("--", f"patch change: Lv {prev[3]:.2f} -> {Y:.2f}")
-                self.acc = []            # first clean reading of a new patch: no trend yet
+                self.acc, self.hist = [], []     # first clean reading of a new patch: no trend yet
             self.skipped = False
             self.acc = (self.acc + [(now, x, y, Y)])[-2:]
+            self.hist = (self.hist + [(x, y, Y)])[-max(1, self.dark_mean):]
             self.fresh = True
 
     def _predicted(self, now):
         """The latest reading, moved along the trend of the last two to where the screen probably is now.
         A reading is the average over its integration time, so it is already old when it arrives."""
         t1, x1, y1, Y1 = self.acc[-1]
+        if Y1 < 1.0 and self.hist:
+            n = len(self.hist)
+            return from_xyY(*(sum(h[i] for h in self.hist) / n for i in range(3)))
         if self.lead <= 0 or len(self.acc) < 2:
             return from_xyY(x1, y1, Y1)
         t0, x0, y0, Y0 = self.acc[0]
@@ -272,7 +270,7 @@ class CA100Emulator:
         stop_check() -> True ends."""
         self.running = True
         self.last_time, self.fresh, self.readings = 0.0, False, 0
-        self.acc, self.skipped = [], False
+        self.acc, self.hist, self.skipped = [], [], False
         threads = [threading.Thread(target=self._reader, daemon=True),
                    threading.Thread(target=self._meter_loop, daemon=True)]
         for t in threads:

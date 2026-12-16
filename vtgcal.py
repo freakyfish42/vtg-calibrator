@@ -948,7 +948,7 @@ def screen_probe(vtg, meter, cfg):
         live.ccss, live.matrix = meter.ccss, meter.matrix
     try:
         emu = ca100.CA100Emulator(g["probe_port"], meter, baud=int(g.get("probe_baud") or 9600),
-                                  prefix=str(g.get("probe_prefix", "no")).lower().startswith("y"),
+                                  prefix=str(g.get("probe_prefix", "yes")).lower().startswith("y"),
                                   log_path=log_path, demo_serial=cfg.get("_demo_serial"))
     except Exception as e:
         raise RuntimeError(f"Could not open {g['probe_port']}: {e}")
@@ -1418,7 +1418,7 @@ def screen_balance_any(vtg, meter, cfg):
 PROFILES_DIR = os.path.join(HERE, "profiles")
 GLOBAL_FILE = os.path.join(HERE, "vtgcal.json")
 GLOBAL_DEFAULTS = {"port": "", "spotread": "", "display_type": "r", "last_profile": "",
-                   "probe_port": "", "probe_baud": "9600", "probe_prefix": "no"}
+                   "probe_port": "", "probe_baud": "9600", "probe_prefix": "yes"}
 
 PROFILE_DEFAULTS = {
     "name": "", "white_point": "D65", "gamma": 2.4, "white_target": 100.0,
@@ -1646,7 +1646,7 @@ def screen_settings(prof, g):
                      ("display_type", "spotread -y letter for the ColorMunki (r = CRT/refresh)"),
                      ("probe_port", "COM port of the adapter wired to the BVM's OPTION connector (BVM probe mode)"),
                      ("probe_baud", "baud rate set for the CA-100 in the BVM (9600 per Sony's manual)"),
-                     ("probe_prefix", "start each reading with 'P1 ' like a CA-100Plus (the BVM-D14H5 rejects it: no)")):
+                     ("probe_prefix", "start each reading with 'P1 ' like a CA-100Plus (the BVM-D14H5 needs it: yes)")):
         v = ask(f"  {k} - {help_}\n    [{g[k]}]: ").strip()
         if v:
             g[k] = v
