@@ -76,7 +76,7 @@ def from_xyY(x, y, Y):
 
 class CA100Emulator:
     def __init__(self, port, meter, baud=9600, prefix=False, log_path=None, echo=print, demo_serial=None,
-                 digits=4, lead=0.75):
+                 digits=4, lead=0.75, holdback=False):
         if demo_serial is not None:
             self.ser = demo_serial
         else:
@@ -85,6 +85,7 @@ class CA100Emulator:
                                      stopbits=serial.STOPBITS_TWO, timeout=0.1)
         self.meter, self.prefix, self.echo = meter, prefix, echo
         self.digits = digits      # the BVM-D14H5J wants x, y as 4 digits; 3 digits read as 0.0313 -> it adds red
+        self.holdback = holdback  # True: do not send the first reading after a patch change (the BVM quits: too slow)
         self.lead = lead          # seconds to predict ahead from the last two readings (0 = off)
         self.log = open(log_path, "a", encoding="utf-8") if log_path else None
         self.remote = False
@@ -238,12 +239,14 @@ class CA100Emulator:
             self.readings += 1
             prev = self.acc[-1] if self.acc else None
             jump = prev is not None and abs(Y - prev[3]) > 0.3 * max(Y, prev[3]) + 0.05
-            if jump and not self.skipped:
+            if jump and self.holdback and not self.skipped:
                 # the patch changed while the meter was integrating: a mix of two patches, not sent
                 self.skipped = True
                 self._log("--", f"patch change, reading held back: x {x:.4f} y {y:.4f} Lv {Y:.2f}")
                 continue
             if jump or self.skipped:
+                if jump:
+                    self._log("--", f"patch change: Lv {prev[3]:.2f} -> {Y:.2f}")
                 self.acc = []            # first clean reading of a new patch: no trend yet
             self.skipped = False
             self.acc = (self.acc + [(now, x, y, Y)])[-2:]
