@@ -942,6 +942,88 @@ def check_levels(cfg):
     return lo, hi
 
 
+def init_model(cfg, keys, a):
+    """The response model J (4 errors x controls); restarted when the set of controls changes."""
+    if cfg.get("J_keys") != keys:
+        cfg["J"] = [[prior_column(k, a)[i] for k in keys] for i in range(4)]
+        cfg["J_keys"], cfg["history"], cfg["J_exact"] = keys, [], False
+    return cfg["J"]
+
+
+def measure_noise(vtg, meter, cfg, lo, echo=print):
+    """-> (readings per grey, working tolerance)."""
+    echo("\n  Measuring meter noise (3 readings of the dark grey)...")
+    _, _, _, rs, bs = measure_balance(vtg, meter, lo, repeats=3)
+    noise = max(max(rs) - min(rs), max(bs) - min(bs)) / 2
+    reps = 1 if 2 * noise <= cfg["tolerance"] else 3      # noisy meter/dark grey: average 3 readings
+    tol = max(cfg["tolerance"], 2 * noise / math.sqrt(reps))
+    echo(f"  Noise +-{noise:.2f}%  ->  working tolerance +-{tol:.1f}%"
+         + ("  (averaging 3 readings per grey)" if reps > 1 else ""))
+    return reps, tol
+
+
+def learn_from_change(cfg, keys, J, e, last, vals, echo=print):
+    """Feed the measured effect of the last change into the model; returns the updated J."""
+    if not last:
+        return J
+    pe, pvals = last
+    du = {k: vals[k] - pvals[k] for k in keys if vals[k] != pvals[k]}
+    if not du:
+        return J
+    de = [e[i] - pe[i] for i in range(4)]
+    pred = [sum(J[i][j] * du.get(k, 0) for j, k in enumerate(keys)) for i in range(4)]
+    echo("  Predicted change  dark R {:+.1f} B {:+.1f}  bright R {:+.1f} B {:+.1f}".format(*pred))
+    echo("  Measured change   dark R {:+.1f} B {:+.1f}  bright R {:+.1f} B {:+.1f}".format(*de))
+    cfg["history"].append([du, de])
+    J, exact = fit_J(cfg["history"], keys, J)
+    cfg["J"], cfg["J_exact"] = J, cfg.get("J_exact") or exact
+    save_config(cfg)
+    return J
+
+
+def plan_round(cfg, keys, J, e, vals):
+    """Next whole-step changes. -> (steps, predicted errors, parked controls, stop) where stop is
+    None, 'limits' (every useful control is at its limit) or 'one_step' (one step would not help)."""
+    limits = parse_limits(cfg)
+    moved = {k for du, _ in cfg["history"] for k in du}
+    damp = 1.0 if cfg.get("J_exact") else 0.7
+    scale = {k: damp * (0.5 if k not in moved and k[1] == "c" else 1.0) for k in keys}
+    if not cfg["history"] and any(k[1] == "d" for k in keys):
+        # nothing known about this set yet: move only the drives, on the bright grey, so they are measured cleanly
+        dk = [k for k in keys if k[1] == "d"]
+        Jb = [[J[i][keys.index(k)] for k in dk] for i in (2, 3)] + [[0.0] * len(dk)] * 2
+        ub, parked = plan_steps(Jb, e[2:] + [0, 0], dk, vals, limits, scale)
+        u = [ub[dk.index(k)] if k in dk else 0.0 for k in keys]
+    else:
+        u, parked = plan_steps(J, e, keys, vals, limits, scale)
+    steps = [round(x) for x in u]
+    if not cfg.get("J_exact"):
+        # still guessing how this set responds: never jump more than 4 steps at once
+        steps = [max(-4, min(4, x)) for x in steps]
+    if not any(steps):
+        for j in sorted(range(len(keys)), key=lambda j: -abs(u[j])):
+            s1 = 1 if u[j] > 0 else -1
+            lim = limits.get(keys[j])
+            if not lim or lim[0] <= vals[keys[j]] + s1 <= lim[1]:
+                steps[j] = s1
+                break
+        if not any(steps):
+            return steps, list(e), parked, "limits"
+    pred = [e[i] + sum(J[i][j] * steps[j] for j in range(len(keys))) for i in range(4)]
+    if cfg.get("J_exact") and max(map(abs, pred)) >= max(map(abs, e)) - 0.2:
+        return steps, pred, parked, "one_step"
+    return steps, pred, parked, None
+
+
+def print_round(rnd, lo, hi, yl, yh, e, tol, echo=print):
+    rl, bl, rh, bh = e
+    echo(f"\n  Round {rnd}")
+    echo(f"   {lo}% grey (Y {yl:.2f})              {hi}% grey (Y {yh:.2f})")
+    for name, e1, e2 in (("R", rl, rh), ("B", bl, bh)):
+        echo(f"   {name} {100 + e1:6.1f}% {'ok' if abs(e1) <= tol else '  '} {bar(100 + e1, 16)}"
+             f"   {name} {100 + e2:6.1f}% {'ok' if abs(e2) <= tol else '  '} {bar(100 + e2, 16)}")
+
+
 def screen_balance(vtg, meter, cfg):
     lo, hi = check_levels(cfg)
     keys = adjust_keys(cfg)
@@ -956,18 +1038,8 @@ def screen_balance(vtg, meter, cfg):
         return
     ask_values(cfg, keys)
     vals = cfg["values"]
-    if cfg.get("J_keys") != keys:                       # controls changed: start learning again
-        cfg["J"] = [[prior_column(k, a)[i] for k in keys] for i in range(4)]
-        cfg["J_keys"], cfg["history"], cfg["J_exact"] = keys, [], False
-    J = cfg["J"]
-
-    print("\n  Measuring meter noise (3 readings of the dark grey)...")
-    _, _, _, rs, bs = measure_balance(vtg, meter, lo, repeats=3)
-    noise = max(max(rs) - min(rs), max(bs) - min(bs)) / 2
-    reps = 1 if 2 * noise <= cfg["tolerance"] else 3      # noisy meter/dark grey: average 3 readings
-    tol = max(cfg["tolerance"], 2 * noise / math.sqrt(reps))
-    print(f"  Noise +-{noise:.2f}%  ->  working tolerance +-{tol:.1f}%"
-          + ("  (averaging 3 readings per grey)" if reps > 1 else ""))
+    J = init_model(cfg, keys, a)
+    reps, tol = measure_noise(vtg, meter, cfg, lo)
 
     last = None
     rnd = 0
@@ -976,60 +1048,21 @@ def screen_balance(vtg, meter, cfg):
         rl, bl, yl, _, _ = measure_balance(vtg, meter, lo, reps)
         rh, bh, yh, _, _ = measure_balance(vtg, meter, hi, reps)
         e = [rl, bl, rh, bh]
-
-        if last:
-            pe, pvals = last
-            du = {k: vals[k] - pvals[k] for k in keys if vals[k] != pvals[k]}
-            if du:
-                de = [e[i] - pe[i] for i in range(4)]
-                pred = [sum(J[i][j] * du.get(k, 0) for j, k in enumerate(keys)) for i in range(4)]
-                print("  Predicted change  dark R {:+.1f} B {:+.1f}  bright R {:+.1f} B {:+.1f}".format(*pred))
-                print("  Measured change   dark R {:+.1f} B {:+.1f}  bright R {:+.1f} B {:+.1f}".format(*de))
-                cfg["history"].append([du, de])
-                J, exact = fit_J(cfg["history"], keys, J)
-                cfg["J"], cfg["J_exact"] = J, cfg.get("J_exact") or exact
-                save_config(cfg)
-
-        print(f"\n  Round {rnd}")
-        print(f"   {lo}% grey (Y {yl:.2f})              {hi}% grey (Y {yh:.2f})")
-        for name, e1, e2 in (("R", rl, rh), ("B", bl, bh)):
-            print(f"   {name} {100 + e1:6.1f}% {'ok' if abs(e1) <= tol else '  '} {bar(100 + e1, 16)}"
-                  f"   {name} {100 + e2:6.1f}% {'ok' if abs(e2) <= tol else '  '} {bar(100 + e2, 16)}")
+        J = learn_from_change(cfg, keys, J, e, last, vals)
+        print_round(rnd, lo, hi, yl, yh, e, tol)
 
         if all(abs(v) <= tol for v in e):
             print("\n  DONE - both greys are within tolerance. Run the Full report to check all levels.")
             break
 
-        moved = {k for du, _ in cfg["history"] for k in du}
+        steps, pred, parked, stop = plan_round(cfg, keys, J, e, vals)
         limits = parse_limits(cfg)
-        damp = 1.0 if cfg.get("J_exact") else 0.7
-        scale = {k: damp * (0.5 if k not in moved and k[1] == "c" else 1.0) for k in keys}
-        if not cfg["history"] and any(k[1] == "d" for k in keys):
-            # nothing known about this set yet: move only the drives, on the bright grey, so they are measured cleanly
-            dk = [k for k in keys if k[1] == "d"]
-            Jb = [[J[i][keys.index(k)] for k in dk] for i in (2, 3)] + [[0.0] * len(dk)] * 2
-            ub, parked = plan_steps(Jb, e[2:] + [0, 0], dk, vals, limits, scale)
-            u = [ub[dk.index(k)] if k in dk else 0.0 for k in keys]
-        else:
-            u, parked = plan_steps(J, e, keys, vals, limits, scale)
         for k in parked:
             print(f"  ({nm(cfg, k)} is at its limit {limits[k]} - the other controls make up for it)")
-        steps = [round(x) for x in u]
-        if not cfg.get("J_exact"):
-            # still guessing how this set responds: never jump more than 4 steps at once
-            steps = [max(-4, min(4, x)) for x in steps]
-        if not any(steps):
-            for j in sorted(range(len(keys)), key=lambda j: -abs(u[j])):
-                s1 = 1 if u[j] > 0 else -1
-                lim = limits.get(keys[j])
-                if not lim or lim[0] <= vals[keys[j]] + s1 <= lim[1]:
-                    steps[j] = s1
-                    break
-            if not any(steps):
-                print("\n  All useful controls are at their limits - this is as close as the set can get.")
-                break
-        pred = [e[i] + sum(J[i][j] * steps[j] for j in range(len(keys))) for i in range(4)]
-        if cfg.get("J_exact") and max(map(abs, pred)) >= max(map(abs, e)) - 0.2:
+        if stop == "limits":
+            print("\n  All useful controls are at their limits - this is as close as the set can get.")
+            break
+        if stop == "one_step":
             print("\n  DONE - as close as one step of these controls allows. Run the Full report.")
             break
 
@@ -1073,6 +1106,228 @@ def screen_balance(vtg, meter, cfg):
         save_config(cfg)
     print("  Current values: " + ", ".join(f"{nm(cfg, k)} {vals[k]}" for k in keys))
     print("  Tip: drive changes alter brightness slightly - re-check Step 1 and Step 2 afterwards.")
+
+
+# ----------------------------------------------------------------- automatic white balance
+# The same measure -> learn -> plan rounds as Step 3, but the changes go straight to the set
+# through a servicelink (serial port, or a dry run that only logs). Guard rails for real hardware:
+# limits, a maximum distance from the original values, a round cap, and a stop on divergence.
+
+def parse_codes(cfg):
+    out = {}
+    for key, code in re.findall(r"(rc|gc|bc|rd|gd|bd)\s*[:=]\s*([^,;\s]+)", str(cfg.get("service_codes", ""))):
+        out[key] = code
+    return out
+
+
+def auto_balance(vtg, meter, cfg, link, max_rounds=12, echo=print):
+    """Measure the dark and bright grey, send gain/bias changes through link, repeat.
+    Returns {'status', 'rounds', 'errors', 'values', 'sent'}; status is one of
+    ok, one_step, limits, max_change, diverging, stalled, max_rounds, dry_run."""
+    lo, hi = check_levels(cfg)
+    keys = adjust_keys(cfg)
+    if not keys:
+        raise RuntimeError("No controls set for this profile (Settings -> adjust).")
+    vals = cfg.setdefault("values", {})
+    missing = [k for k in keys if vals.get(k) is None]
+    if missing:
+        raise RuntimeError("Current service values unknown for " + ", ".join(nm(cfg, k) for k in missing)
+                           + " - type them in Step 3 first (they are the starting point and the backup).")
+    orig = cfg.setdefault("original_values", {})
+    for k in keys:
+        orig.setdefault(k, vals[k])
+    orig.setdefault("saved", datetime.now().strftime("%Y-%m-%d %H:%M"))
+    limits = parse_limits(cfg)
+    max_change = int(cfg.get("max_change") or 0)
+    settle = float(cfg.get("settle") or 0)
+
+    J = init_model(cfg, keys, lo / hi)
+    reps, tol = measure_noise(vtg, meter, cfg, lo, echo)
+    result = {"status": "max_rounds", "rounds": 0, "errors": [], "values": vals, "sent": [], "tolerance": tol}
+    last, worse, best, stale = None, 0, float("inf"), 0
+    for rnd in range(1, max_rounds + 1):
+        rl, bl, yl, _, _ = measure_balance(vtg, meter, lo, reps)
+        rh, bh, yh, _, _ = measure_balance(vtg, meter, hi, reps)
+        e = [rl, bl, rh, bh]
+        result["rounds"] = rnd
+        result["errors"].append(e)
+        J = learn_from_change(cfg, keys, J, e, last, vals, echo)
+        print_round(rnd, lo, hi, yl, yh, e, tol, echo)
+        if all(abs(v) <= tol for v in e):
+            result["status"] = "ok"
+            break
+        err = max(map(abs, e))
+        if last and err > max(map(abs, last[0])) + tol:
+            worse += 1
+            if worse >= 2:
+                result["status"] = "diverging"
+                break
+        else:
+            worse = 0
+        if err < best - 0.1:
+            best, stale = err, 0
+        else:
+            stale += 1
+            if stale >= 3:
+                result["status"] = "stalled"
+                break
+
+        steps, pred, parked, stop = plan_round(cfg, keys, J, e, vals)
+        for k in parked:
+            echo(f"  ({nm(cfg, k)} is at its limit {limits[k]} - the other controls make up for it)")
+        if stop:
+            result["status"] = stop
+            break
+        new = {k: vals[k] + s for k, s in zip(keys, steps) if s}
+        if max_change:
+            far = [k for k, v in new.items() if abs(v - orig[k]) > max_change]
+            if far:
+                echo("  Would move " + ", ".join(f"{nm(cfg, k)} to {new[k]}" for k in far)
+                     + f", more than {max_change} from the original - stopping to be safe (Settings -> max_change).")
+                result["status"] = "max_change"
+                break
+        echo("  Sending (" + link.name + "): " + ", ".join(f"{nm(cfg, k)} {vals[k]} -> {v}" for k, v in new.items())
+             + "   expected after: dark R {:.1f}% B {:.1f}%  bright R {:.1f}% B {:.1f}%".format(*[100 + p for p in pred]))
+        link.send_values({k: (vals[k], v) for k, v in new.items()})
+        if not link.moves_display:
+            echo("  Dry run on a real set: nothing was sent, so the picture did not change. Stopping after one round.")
+            result["status"] = "dry_run"
+            break
+        last = (e, dict(vals))
+        vals.update(new)
+        save_config(cfg)
+        if settle:
+            time.sleep(settle)
+    result["sent"] = list(link.sent)
+    save_config(cfg)
+    return result
+
+
+def verify_greyscale(vtg, meter, cfg, levels=(0, 10, 20, 30, 40, 50, 60, 70, 80, 90, 100)):
+    """Measure a greyscale and compare it with the profile's targets: white point (dE2000 per level),
+    gamma, and peak white. Primaries can't be changed by gain/bias, so they are not part of this."""
+    data = {}
+    for pct in levels:
+        vtg.show(pct)
+        data[pct] = meter.read()
+    Yw, Yb = data[100][1], data[0][1]
+    rows = []
+    for pct in sorted(data):
+        XYZ = data[pct]
+        gam = math.log(max(XYZ[1], 1e-6) / Yw) / math.log(pct / 100) if 0 < pct < 100 else None
+        rows.append({"level": pct, "Y": XYZ[1], "xy": xyz_to_xy(*XYZ), "gamma": gam,
+                     "de": grey_de(XYZ, Yw) if pct >= 10 else None})
+    des = [r["de"] for r in rows if r["de"] is not None]
+    gams = [r["gamma"] for r in rows if r["gamma"] is not None and r["level"] >= 20]
+    return {"rows": rows, "white_Y": Yw, "black_Y": Yb, "white_xy": xyz_to_xy(*data[100]),
+            "de_avg": sum(des) / len(des), "de_max": max(des),
+            "gamma_avg": sum(gams) / len(gams) if gams else float("nan"),
+            "gamma_target": cfg["gamma"], "white_target": cfg["white_target"], "target_xy": WP}
+
+
+def print_verify(v, echo=print):
+    echo("\n  Level   Y cd/m2   gamma   dE2000   x       y")
+    for r in v["rows"]:
+        g = f"{r['gamma']:5.2f}" if r["gamma"] is not None else "  -  "
+        d = f"{r['de']:6.2f}" if r["de"] is not None else "   -  "
+        echo(f"  {r['level']:3d}%  {r['Y']:9.3f}   {g}   {d}   {r['xy'][0]:.4f}  {r['xy'][1]:.4f}")
+    echo(f"  White {v['white_xy'][0]:.4f},{v['white_xy'][1]:.4f} (target {v['target_xy'][0]:.4f},{v['target_xy'][1]:.4f})"
+         f"  {v['white_Y']:.1f} cd/m2 (target {v['white_target']:.0f})")
+    echo(f"  Greyscale dE2000 average {v['de_avg']:.2f}, worst {v['de_max']:.2f}   "
+         f"gamma {v['gamma_avg']:.2f} (target {v['gamma_target']})")
+    if abs(v["gamma_avg"] - v["gamma_target"]) > 0.1:
+        echo("  Gamma is off target: that is Brightness/black level (Step 1), not gain/bias.")
+
+
+AUTO_STATUS = {
+    "ok": "DONE - both greys are within tolerance.",
+    "one_step": "DONE - as close as one step of these controls allows.",
+    "limits": "All useful controls are at their limits - this is as close as the set can get.",
+    "max_change": "Stopped: the next change would go too far from the original values.",
+    "diverging": "Stopped: the error grew twice in a row. The commands may not do what the template assumes.",
+    "stalled": "Stopped: three rounds without getting closer (meter noise, or controls at their limits).",
+    "max_rounds": "Stopped after the maximum number of rounds.",
+    "dry_run": "Dry run finished: the log above shows what would have been sent.",
+}
+
+
+def make_link(cfg, dry, echo=print, log_path=None):
+    import servicelink
+    codes = parse_codes(cfg)
+    if dry:
+        return servicelink.DryRunLink(cfg.get("service_cmd") or "{code}={value}\\r", codes,
+                                      sim_tv=cfg.get("_demo_tv"), echo=echo, log_path=log_path)
+    g = cfg["_global"]
+    if not g.get("service_port"):
+        g["service_port"] = ask("  COM port of the adapter on the BVM's service/remote port (e.g. COM5): ").strip()
+        save_global(g)
+    return servicelink.SerialLink(g["service_port"], cfg.get("service_cmd"), codes,
+                                  baud=g.get("service_baud") or 9600, fmt=g.get("service_format") or "8N1",
+                                  echo=echo, log_path=log_path)
+
+
+def screen_auto(vtg, meter, cfg):
+    print("\n== Automatic white balance (sends gain/bias to the set) - EXPERIMENTAL ==")
+    print("""  Measures the dark and bright grey with the ColorMunki and sends the gain/bias changes
+  straight to the set, round after round, until it is within tolerance.
+  DRY RUN only logs the commands it would send (safe; in demo mode the simulated set follows them).
+  SERIAL sends them with the profile's service_cmd template - only once the BVM's command
+  format is known. Every byte is logged to service-log-*.txt.""")
+    demo = bool(cfg.get("_demo_tv"))
+    keys = adjust_keys(cfg)
+    if demo:
+        for k in keys:
+            cfg.setdefault("values", {}).setdefault(k, 0)
+    else:
+        ask_values(cfg, keys)
+    choice = "d" if demo else ask("  d = dry run (default), s = send over serial: ").strip().lower() or "d"
+    if choice == "s" and not cfg.get("service_cmd"):
+        print("  No service_cmd template in this profile yet (Settings) - running as a dry run.")
+        choice = "d"
+    log_path = os.path.join(HERE, f"service-log-{datetime.now():%Y%m%d-%H%M%S}.txt")
+    link = make_link(cfg, choice != "s", log_path=log_path)
+    try:
+        res = auto_balance(vtg, meter, cfg, link, max_rounds=int(cfg.get("max_rounds") or 12))
+    finally:
+        link.close()
+    print("\n  " + AUTO_STATUS.get(res["status"], res["status"]))
+    print("  Current values: " + ", ".join(f"{nm(cfg, k)} {cfg['values'][k]}" for k in keys))
+    print(f"  Log: {log_path}")
+    if res["status"] in ("ok", "one_step", "limits", "stalled"):
+        print("\n  Checking the whole greyscale against the targets...")
+        print_verify(verify_greyscale(vtg, meter, cfg))
+
+
+class _FastFakeMeter(FakeMeter):
+    def read(self):
+        return apply_matrix(self.tv.light(), self.matrix)
+
+
+def simulate(rounds=12, seed=None, echo=print):
+    """Run the automatic loop end to end with no hardware: simulated BVM, VTG and meter, dry-run link."""
+    import random
+    import servicelink
+    if seed is not None:
+        random.seed(seed)
+    tv = FakeTV()
+    vtg, meter = FakeVTG(tv), _FastFakeMeter(tv)
+    cfg = dict(PROFILE_DEFAULTS, **TEMPLATES[2][1])
+    cfg.update(name="BVM-D14H5 (simulated)", _slug="_simulated", values={k: 0 for k in ALL_KEYS},
+               limits="rc:-30-30,bc:-30-30,rd:-30-30,bd:-30-30", settle=0, max_change=25, _demo_tv=tv)
+    global save_config
+    real_save = save_config
+    save_config = lambda prof: None           # never write a profile from the simulator
+    try:
+        set_white_point(cfg)
+        link = servicelink.DryRunLink(cfg.get("service_cmd") or "{code}={value}\\r", sim_tv=tv, echo=echo)
+        res = auto_balance(vtg, meter, cfg, link, max_rounds=rounds, echo=echo)
+        echo("\n  " + AUTO_STATUS.get(res["status"], res["status"]))
+        ver = verify_greyscale(vtg, meter, cfg)
+        print_verify(ver, echo)
+    finally:
+        save_config = real_save
+    res["verify"] = ver
+    return res
 
 
 def screen_report(vtg, meter, cfg):
@@ -1303,7 +1558,8 @@ def screen_balance_any(vtg, meter, cfg):
 PROFILES_DIR = os.path.join(HERE, "profiles")
 GLOBAL_FILE = os.path.join(HERE, "vtgcal.json")
 GLOBAL_DEFAULTS = {"port": "", "spotread": "", "display_type": "r", "last_profile": "",
-                   "probe_port": "", "probe_baud": "9600", "probe_prefix": "yes"}
+                   "probe_port": "", "probe_baud": "9600", "probe_prefix": "yes",
+                   "service_port": "", "service_baud": "9600", "service_format": "8N1"}
 
 PROFILE_DEFAULTS = {
     "name": "", "white_point": "D65", "gamma": 2.4, "white_target": 100.0,
@@ -1311,6 +1567,7 @@ PROFILE_DEFAULTS = {
     "controls": "numbers", "adjust": "rc,bc,rd,bd", "names": {}, "limits": "",
     "contrast": "numbers", "sync": "RGBS", "vtg_rate": "480i 60 Hz", "notes": "",
     "ccss": "", "chroma": "numbers",
+    "service_cmd": "", "service_codes": "", "max_change": 12, "max_rounds": 12, "settle": 1.5,
 }
 PROFILE_HELP = {
     "name": "name shown in the list",
@@ -1331,6 +1588,12 @@ PROFILE_HELP = {
     "notes": "anything: input used, service menu code, cable...",
     "ccss": "path to a CRT spectral correction file (.ccss) for the ColorMunki, empty = none",
     "chroma": "Chroma/Phase controls: numbers or knob",
+    "service_cmd": "automatic white balance: command template for the set's service port, e.g. {code}={value}\\r "
+                   "(fields {code} {key} {value} {delta} {old} {hex2}); empty = unknown, dry run only",
+    "service_codes": "what the set calls each control in that command, e.g. rd:RGAIN,bd:BGAIN,rc:RBIAS,bc:BBIAS",
+    "max_change": "automatic mode never moves a control further than this from its original value (0 = no limit)",
+    "max_rounds": "automatic mode gives up after this many rounds",
+    "settle": "seconds to wait after sending before measuring again",
 }
 TEMPLATES = [
     ("Bang & Olufsen BeoVision 3-28 (from its service manual)",
@@ -1531,7 +1794,10 @@ def screen_settings(prof, g):
                      ("display_type", "spotread -y letter for the ColorMunki (r = CRT/refresh)"),
                      ("probe_port", "COM port of the adapter wired to the BVM's OPTION connector (BVM probe mode)"),
                      ("probe_baud", "baud rate set for the CA-100 in the BVM (9600 per Sony's manual)"),
-                     ("probe_prefix", "start each reading with 'P1 ' like a CA-100Plus (yes/no)")):
+                     ("probe_prefix", "start each reading with 'P1 ' like a CA-100Plus (yes/no)"),
+                     ("service_port", "COM port of the adapter on the set's service/remote port (automatic mode)"),
+                     ("service_baud", "baud rate of that port"),
+                     ("service_format", "data bits, parity, stop bits of that port, e.g. 8N1 or 7E2")):
         v = ask(f"  {k} - {help_}\n    [{g[k]}]: ").strip()
         if v:
             g[k] = v
@@ -1598,7 +1864,12 @@ def demo_setup():
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--demo", action="store_true", help="simulate the VTG, meter and TV")
+    ap.add_argument("--auto-sim", action="store_true",
+                    help="run the automatic white balance once on a simulated BVM (dry run, no hardware, no menu)")
     args = ap.parse_args()
+    if args.auto_sim:
+        res = simulate()
+        sys.exit(0 if res["status"] in ("ok", "one_step") else 1)
 
     if args.demo:
         global DEMO
@@ -1647,6 +1918,7 @@ def main():
             ("Full measurement + report", screen_report),
             ("Chroma / Phase for component and composite inputs", screen_chroma),
             ("BVM probe mode: let a Sony BVM calibrate itself (experimental)", screen_probe),
+            ("Automatic white balance over the service port (experimental, dry run by default)", screen_auto),
             ("Meter correction from phosphors (make on the BVM, copy to similar sets)", screen_meter_correction)]
     while True:
         print(f"\n==== VTG Calibrator ====   TV: {prof['name']}")
