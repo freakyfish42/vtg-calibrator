@@ -15,6 +15,7 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
 import time
 from datetime import datetime
 
@@ -282,6 +283,80 @@ class Meter:
                 if line.strip():
                     out.append(line.rstrip())
         return out
+
+class LiveMeter(Meter):
+    """Keeps one spotread running and reading continuously (about a second per reading instead of the
+    seconds it takes to start spotread each time). Used by BVM probe mode, where the BVM wants a stream.
+    With its input closed, spotread takes reading after reading on its own; read() returns the next one."""
+
+    def __init__(self, spotread, display_type):
+        super().__init__(spotread, display_type)
+        self.p, self.latest, self.error, self.count = None, None, None, 0
+        self.cond = threading.Condition()
+
+    def _pump(self, p):
+        buf = ""
+        while True:
+            chunk = p.stdout.read(256)
+            if not chunk:
+                break
+            buf += chunk.decode("ascii", "replace")
+            *lines, buf = re.split(r"[\r\n]+", buf)
+            for line in lines:
+                m = re.search(r"XYZ:\s*([-\d.]+)\s+([-\d.]+)\s+([-\d.]+)", line)
+                with self.cond:
+                    if m:
+                        XYZ = apply_matrix(tuple(max(0.0, float(v)) for v in m.groups()), self.matrix)
+                        self.latest, self.error = (XYZ, time.time()), None
+                        self.count += 1
+                    elif "failed" in line.lower() or "error" in line.lower():
+                        self.error = (line.strip(), time.time())
+                    else:
+                        continue
+                    self.cond.notify_all()
+        with self.cond:
+            self.error = ("spotread stopped", time.time())
+            self.cond.notify_all()
+
+    def _start(self):
+        cmd = [self.exe]
+        if self.dtype:
+            cmd += ["-y", self.dtype]
+        if self.ccss:
+            cmd += ["-X", self.ccss]
+        try:
+            self.p = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                      stderr=subprocess.STDOUT, bufsize=0)
+        except OSError as e:
+            raise RuntimeError(f"Could not run spotread ({self.exe}): {e}. Fix the path under Settings.")
+        threading.Thread(target=self._pump, args=(self.p,), daemon=True).start()
+
+    def read(self, timeout=40):
+        if self.p is None or self.p.poll() is not None:
+            self._start()
+        t0 = time.time()
+        with self.cond:
+            while True:
+                if self.latest and self.latest[1] >= t0:
+                    return self.latest[0]
+                if self.error and self.error[1] >= t0:
+                    msg = self.error[0]
+                    if "wrong position" in msg or "stopped" in msg:
+                        self.close()
+                    raise RuntimeError(msg + (" - swing the white diffuser off the meter's lens"
+                                              if "wrong position" in msg else ""))
+                left = timeout - (time.time() - t0)
+                if left <= 0:
+                    raise RuntimeError("no reading from spotread for %d s" % timeout)
+                self.cond.wait(left)
+
+    def close(self):
+        if self.p is not None:
+            try:
+                self.p.kill()
+            except OSError:
+                pass
+            self.p = None
 
 
 # ----------------------------------------------------------------- demo mode (no hardware)
@@ -835,13 +910,21 @@ def screen_probe(vtg, meter, cfg):
         print("  That port is the VTG's. Use a second adapter, or restart without the VTG (w at startup).")
         return
     log_path = os.path.join(HERE, f"probe-log-{datetime.now():%Y%m%d-%H%M%S}.txt")
+    live = None
+    if isinstance(meter, Meter):
+        live = meter = LiveMeter(meter.exe, meter.dtype)
+        live.ccss, live.matrix = cfg.get("ccss", ""), display_matrix(cfg)
     try:
         emu = ca100.CA100Emulator(g["probe_port"], meter, baud=int(g.get("probe_baud") or 9600),
-                                  prefix=str(g.get("probe_prefix", "yes")).lower().startswith("y"),
+                                  prefix=str(g.get("probe_prefix", "no")).lower().startswith("y"),
                                   log_path=log_path, demo_serial=cfg.get("_demo_serial"))
     except Exception as e:
         raise RuntimeError(f"Could not open {g['probe_port']}: {e}")
-    emu.run(stop_check=lambda: key_pressed() or cfg.get("_demo_stop", lambda: False)())
+    try:
+        emu.run(stop_check=lambda: key_pressed() or cfg.get("_demo_stop", lambda: False)())
+    finally:
+        if live:
+            live.close()
     print(f"\n  Stopped. Received {emu.stats['rx']} commands, sent {emu.stats['tx']} readings, "
           f"{emu.stats['unknown']} unknown commands.\n  Log: {log_path}")
     if emu.stats["rx"] == 0:
@@ -1303,7 +1386,7 @@ def screen_balance_any(vtg, meter, cfg):
 PROFILES_DIR = os.path.join(HERE, "profiles")
 GLOBAL_FILE = os.path.join(HERE, "vtgcal.json")
 GLOBAL_DEFAULTS = {"port": "", "spotread": "", "display_type": "r", "last_profile": "",
-                   "probe_port": "", "probe_baud": "9600", "probe_prefix": "yes"}
+                   "probe_port": "", "probe_baud": "9600", "probe_prefix": "no"}
 
 PROFILE_DEFAULTS = {
     "name": "", "white_point": "D65", "gamma": 2.4, "white_target": 100.0,
@@ -1531,7 +1614,7 @@ def screen_settings(prof, g):
                      ("display_type", "spotread -y letter for the ColorMunki (r = CRT/refresh)"),
                      ("probe_port", "COM port of the adapter wired to the BVM's OPTION connector (BVM probe mode)"),
                      ("probe_baud", "baud rate set for the CA-100 in the BVM (9600 per Sony's manual)"),
-                     ("probe_prefix", "start each reading with 'P1 ' like a CA-100Plus (yes/no)")):
+                     ("probe_prefix", "start each reading with 'P1 ' like a CA-100Plus (the BVM-D14H5 rejects it: no)")):
         v = ask(f"  {k} - {help_}\n    [{g[k]}]: ").strip()
         if v:
             g[k] = v

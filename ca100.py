@@ -7,8 +7,14 @@ Protocol (from the Konica Minolta CA-100Plus manual, "CA-100 compatible" mode):
   * F1 / F0 remote on/off, I zero-cal, M0 xyLv / M1 TduvLv, S0-S3 sync, H1/H0 hold,
     Z status, K memory recall, U/A/C/N/O/P/L/J/E/R/G/B/W settings
   * in remote mode the instrument sends a line after EVERY measurement, ending in CR:
-      xyLv:    "P1 310;330; 150"      (x, y = 3 decimals without "0.", Lv 4 chars)
-      TduvLv:  "P1  6500; 005; 150"
+      xyLv:    "310;330; 150"         (x, y = 3 decimals without "0.", Lv 4 chars)
+      TduvLv:  " 6500; 005; 150"
+    The CA-100Plus manual shows a "P1 " in front; a real BVM-D14H5J rejects that (prefix=False).
+
+Seen on a real BVM-D14H5J (COLOR TEMP ADJ -> PROBE -> CA-100 -> START):
+  * it needs a synced input picture, else "SIGNAL UNSTABLE"; it measures THAT picture (feed 100 IRE
+    white for HIGH LIGHT, 20 IRE for LOW LIGHT), it does not make its own patches
+  * it sends CR, then "F1&M0&H0" CR, wants a reading within about 2 s, and ends with "F0"
   * it only sends while the host holds CTS active (the BVM's RTS on the cable)
 Everything the BVM sends is logged, so if Sony's firmware expects something different
 the log shows exactly what to change.
@@ -56,7 +62,7 @@ def fmt_measurement(XYZ, mode, prefix=True):
 
 
 class CA100Emulator:
-    def __init__(self, port, meter, baud=9600, prefix=True, log_path=None, echo=print, demo_serial=None):
+    def __init__(self, port, meter, baud=9600, prefix=False, log_path=None, echo=print, demo_serial=None):
         if demo_serial is not None:
             self.ser = demo_serial
         else:
@@ -123,6 +129,9 @@ class CA100Emulator:
     def handle(self, cmd):
         c = cmd.strip()
         if not c:
+            return
+        if not c[0].isalpha() or not c.isprintable():
+            self._log("--", f"line noise ignored: {c!r} (the BVM sends this when it resets its port)")
             return
         self.stats["rx"] += 1
         self._log("RX", c)

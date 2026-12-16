@@ -121,7 +121,7 @@ female, black probe on pin 5 (GND):
 
 | DB9 pin | Expected for RS-232 | What it means if different |
 |---|---|---|
-| 2 (BVM TXD) | **negative**, about -5 to -12 V | about +3.3 or +5 V: the port is TTL level. **Stop**, do not connect the RS-232 adapter; tell Claude the reading. |
+| 2 (BVM TXD) | **negative**, about -5 to -12 V (measured: -8 V) | about +3.3 or +5 V: the port is TTL level. **Stop**, do not connect the RS-232 adapter; tell Claude the reading. |
 | 8 (BVM RTS) | positive when the BVM wants readings, negative otherwise | 0 V: RTS is not driven; the CTS wire does nothing (harmless) |
 | 3 (BVM RXD) | near 0 V | - |
 
@@ -133,7 +133,8 @@ on your set: swap DB9 pins 2 and 3.
 1. Connect the adapter, start `python vtgcal.py` (pick "w" at startup if the VTG
    is not connected), menu "BVM probe mode", enter the adapter's COM port.
 2. On the BVM: COLOR TEMP ADJ -> PROBE -> CA-100, set the target (or LOAD REF
-   VALUE D65/D93), ColorMunki on the screen centre, START.
+   VALUE D65/D93), ColorMunki on the screen centre (white diffuser
+   swung off the lens), a steady 100 IRE white picture on the input, START.
 3. The screen prints every line the BVM sends (RX) and every reading sent (TX),
    and saves it all in `probe-log-*.txt`.
    - Nothing received: check the COM port, then try swapping DB9 pins 2 and 3.
@@ -146,20 +147,18 @@ on your set: swap DB9 pins 2 and 3.
 These could not be confirmed from the public documents and are worth checking
 on the set:
 
-1. **Voltage levels.** No Sony document found states the OPTION port's levels.
-   RS-232 is inferred from Sony using a passive cable to the CA-100. Test 3
-   above settles it before anything is connected.
-2. **Which side the signal names describe.** The Mini-DIN table names TXD 6 /
-   RXD 8 / RTS 3. This guide reads them as the BVM's own signals (matching how
-   the real cable must cross over to the CA-100). If test 3 shows the negative
-   idle voltage on pin 3 instead of pin 2, swap them.
+1. **Voltage levels.** Confirmed RS-232 on a BVM-D14H5J: TXD (pin 6) -8 V idle,
+   RTS (pin 3) 8 V, RXD (pin 8) 0 V.
+2. **Which side the signal names describe.** Confirmed: they are the BVM's own
+   signals, so the table above is right.
 3. **The BKM-11R also uses this port** (reported as RS-422, 5 V powered). Pins
    1, 2 and 5 may carry those signals. They are left unconnected here, so the
    cable is safe, but do not plug this cable in while the BVM is set up for a
    BKM-11R.
-4. **The BVM's exact CA-100 protocol** (what it sends, whether it wants the
-   "P1 " prefix) comes from the CA-100's manual, not from Sony. The log from
-   the first run is what shows it; `probe_prefix` can be switched off in Settings.
+4. **The BVM's exact CA-100 protocol** is partly confirmed on a real set: it sends
+   `F1&M0&H0`, wants a reading within 2 s, rejects readings that start with "P1 "
+   and accepts plain `xxx;yyy;Lv`. How it steps from HIGH LIGHT to LOW LIGHT is
+   still being worked out.
 5. **J (Japanese) model menus** may label the probe options differently from the
    English manual.
 
