@@ -285,14 +285,28 @@ class Meter:
         return out
 
 class LiveMeter(Meter):
-    """Keeps one spotread running and reading continuously (about a second per reading instead of the
-    seconds it takes to start spotread each time). Used by BVM probe mode, where the BVM wants a stream.
-    With its input closed, spotread takes reading after reading on its own; read() returns the next one."""
+    """Keeps one spotread running and taking reading after reading (about 1.5 s each instead of the
+    seconds it takes to start spotread every time). Used by BVM probe mode, where the BVM wants a stream.
+    spotread asks for a key before each reading. On Windows it reads that key from its console, so it
+    runs in a hidden console of its own and keyinject.py types the key; elsewhere the key goes to stdin."""
+    PROMPT = "take a reading"
 
-    def __init__(self, spotread, display_type):
+    def __init__(self, spotread, display_type, extra_args=("-Y", "A")):
         super().__init__(spotread, display_type)
-        self.p, self.latest, self.error, self.count = None, None, None, 0
+        self.extra_args = list(extra_args)      # -Y A: fixed integration time, 4-5x faster on dark patches
+        self.p, self.inj, self.latest, self.error, self.count = None, None, None, None, 0
         self.cond = threading.Condition()
+
+    def _key(self):
+        try:
+            if self.inj is not None:
+                self.inj.stdin.write(b"k\n")
+                self.inj.stdin.flush()
+            elif self.p is not None and self.p.stdin:
+                self.p.stdin.write(b" ")
+                self.p.stdin.flush()
+        except OSError:
+            pass
 
     def _pump(self, p):
         buf = ""
@@ -303,6 +317,8 @@ class LiveMeter(Meter):
             buf += chunk.decode("ascii", "replace")
             *lines, buf = re.split(r"[\r\n]+", buf)
             for line in lines:
+                if self.PROMPT in line:
+                    self._key()
                 m = re.search(r"XYZ:\s*([-\d.]+)\s+([-\d.]+)\s+([-\d.]+)", line)
                 with self.cond:
                     if m:
@@ -314,6 +330,9 @@ class LiveMeter(Meter):
                     else:
                         continue
                     self.cond.notify_all()
+            if self.PROMPT in buf:          # the prompt has no line end after it
+                self._key()
+                buf = ""
         with self.cond:
             self.error = ("spotread stopped", time.time())
             self.cond.notify_all()
@@ -324,15 +343,27 @@ class LiveMeter(Meter):
             cmd += ["-y", self.dtype]
         if self.ccss:
             cmd += ["-X", self.ccss]
+        cmd += self.extra_args
         try:
-            self.p = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                      stderr=subprocess.STDOUT, bufsize=0)
+            if os.name == "nt":
+                si = subprocess.STARTUPINFO()
+                si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+                si.wShowWindow = 0
+                self.p = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                          stderr=subprocess.STDOUT, bufsize=0,
+                                          creationflags=subprocess.CREATE_NEW_CONSOLE, startupinfo=si)
+                self.inj = subprocess.Popen([sys.executable, os.path.join(HERE, "keyinject.py"), str(self.p.pid)],
+                                            stdin=subprocess.PIPE, creationflags=subprocess.CREATE_NO_WINDOW)
+            else:
+                self.p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                          stderr=subprocess.STDOUT, bufsize=0)
         except OSError as e:
             raise RuntimeError(f"Could not run spotread ({self.exe}): {e}. Fix the path under Settings.")
         threading.Thread(target=self._pump, args=(self.p,), daemon=True).start()
 
     def read(self, timeout=40):
         if self.p is None or self.p.poll() is not None:
+            self.close()
             self._start()
         t0 = time.time()
         with self.cond:
@@ -341,8 +372,8 @@ class LiveMeter(Meter):
                     return self.latest[0]
                 if self.error and self.error[1] >= t0:
                     msg = self.error[0]
-                    if "wrong position" in msg or "stopped" in msg:
-                        self.close()
+                    self.close()
+                    time.sleep(3)           # the meter needs a moment before spotread can open it again
                     raise RuntimeError(msg + (" - swing the white diffuser off the meter's lens"
                                               if "wrong position" in msg else ""))
                 left = timeout - (time.time() - t0)
@@ -351,12 +382,13 @@ class LiveMeter(Meter):
                 self.cond.wait(left)
 
     def close(self):
-        if self.p is not None:
-            try:
-                self.p.kill()
-            except OSError:
-                pass
-            self.p = None
+        for proc in (self.p, self.inj):
+            if proc is not None:
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+        self.p = self.inj = None
 
 
 # ----------------------------------------------------------------- demo mode (no hardware)
@@ -913,7 +945,7 @@ def screen_probe(vtg, meter, cfg):
     live = None
     if isinstance(meter, Meter):
         live = meter = LiveMeter(meter.exe, meter.dtype)
-        live.ccss, live.matrix = cfg.get("ccss", ""), display_matrix(cfg)
+        live.ccss, live.matrix = meter.ccss, meter.matrix
     try:
         emu = ca100.CA100Emulator(g["probe_port"], meter, baud=int(g.get("probe_baud") or 9600),
                                   prefix=str(g.get("probe_prefix", "no")).lower().startswith("y"),

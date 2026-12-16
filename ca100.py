@@ -7,9 +7,10 @@ Protocol (from the Konica Minolta CA-100Plus manual, "CA-100 compatible" mode):
   * F1 / F0 remote on/off, I zero-cal, M0 xyLv / M1 TduvLv, S0-S3 sync, H1/H0 hold,
     Z status, K memory recall, U/A/C/N/O/P/L/J/E/R/G/B/W settings
   * in remote mode the instrument sends a line after EVERY measurement, ending in CR:
-      xyLv:    "310;330; 150"         (x, y = 3 decimals without "0.", Lv 4 chars)
+      xyLv:    "3127;3290; 150"       (x, y = 4 decimals without "0.", Lv 4 chars)
       TduvLv:  " 6500; 005; 150"
-    The CA-100Plus manual shows a "P1 " in front; a real BVM-D14H5J rejects that (prefix=False).
+    The CA-100Plus manual shows "P1 310;330; 150". A real BVM-D14H5J rejects the "P1 " (prefix=False)
+    and reads 3-digit x, y as 0.0310, so it adds red until REGISTER LIMIT (digits=4).
 
 Seen on a real BVM-D14H5J (COLOR TEMP ADJ -> PROBE -> CA-100 -> START):
   * it needs a synced input picture, else "SIGNAL UNSTABLE"; it measures THAT picture (feed 100 IRE
@@ -49,7 +50,7 @@ def fmt_lv(lv):
     return f"{lv:4.2f}"
 
 
-def fmt_measurement(XYZ, mode, prefix=True):
+def fmt_measurement(XYZ, mode, prefix=False, digits=4):
     X, Y, Z = XYZ
     s = X + Y + Z
     x, y = (X / s, Y / s) if s > 0 else (0.0, 0.0)
@@ -58,11 +59,24 @@ def fmt_measurement(XYZ, mode, prefix=True):
         T, duv = cct_duv(x, y)
         d = round(abs(duv) * 1000)
         return f"{head}{min(99999, max(0, round(T))):5d};{'-' if duv < 0 else ' '}{d:03d};{fmt_lv(Y)}"
-    return f"{head}{min(999, round(x * 1000)):03d};{min(999, round(y * 1000)):03d};{fmt_lv(Y)}"
+    k = 10 ** digits
+    return f"{head}{min(k - 1, round(x * k)):0{digits}d};{min(k - 1, round(y * k)):0{digits}d};{fmt_lv(Y)}"
+
+
+def xyY(XYZ):
+    X, Y, Z = XYZ
+    s = X + Y + Z
+    return (X / s, Y / s, Y) if s > 0 else (0.0, 0.0, 0.0)
+
+
+def from_xyY(x, y, Y):
+    x, y = min(0.9, max(0.0001, x)), min(0.9, max(0.0001, y))
+    return (x * Y / y, Y, max(0.0, 1 - x - y) * Y / y)
 
 
 class CA100Emulator:
-    def __init__(self, port, meter, baud=9600, prefix=False, log_path=None, echo=print, demo_serial=None):
+    def __init__(self, port, meter, baud=9600, prefix=False, log_path=None, echo=print, demo_serial=None,
+                 digits=4, lead=0.75):
         if demo_serial is not None:
             self.ser = demo_serial
         else:
@@ -70,6 +84,8 @@ class CA100Emulator:
             self.ser = serial.Serial(port, baud, bytesize=serial.SEVENBITS, parity=serial.PARITY_EVEN,
                                      stopbits=serial.STOPBITS_TWO, timeout=0.1)
         self.meter, self.prefix, self.echo = meter, prefix, echo
+        self.digits = digits      # the BVM-D14H5J wants x, y as 4 digits; 3 digits read as 0.0313 -> it adds red
+        self.lead = lead          # seconds to predict ahead from the last two readings (0 = off)
         self.log = open(log_path, "a", encoding="utf-8") if log_path else None
         self.remote = False
         self.mode = 0             # 0 xyLv, 1 TduvLv
@@ -151,7 +167,7 @@ class CA100Emulator:
         elif op == "H":
             self.hold = arg.startswith("1")
             if self.hold and self.last:
-                self.send(fmt_measurement(self.last, self.mode, self.prefix))
+                self.send(fmt_measurement(self.last, self.mode, self.prefix, self.digits))
         elif op == "Z":
             self.send(self.status_string())
         elif op == "K":
@@ -207,7 +223,7 @@ class CA100Emulator:
 
     # ------------------------------------------------------------- main loop
     def _meter_loop(self):
-        """Measure continuously in the background; spotread takes seconds per reading, the BVM waits ~2 s."""
+        """Measure continuously in the background; the BVM wants a line at least once a second."""
         while self.running:
             try:
                 XYZ = self.meter.read()
@@ -215,39 +231,65 @@ class CA100Emulator:
                 self._log("!!", f"meter: {e}")
                 time.sleep(1)
                 continue
-            self.last, self.last_time, self.fresh = XYZ, time.time(), True
+            now = time.time()
+            x, y, Y = xyY(XYZ)
+            self.last, self.last_time = XYZ, now
             self.readings += 1
+            prev = self.acc[-1] if self.acc else None
+            jump = prev is not None and (Y > 2 * prev[3] + 0.05 or Y < 0.5 * prev[3] - 0.05)
+            if jump and not self.skipped:
+                # the patch changed while the meter was integrating: a mix of two patches, not sent
+                self.skipped = True
+                self._log("--", f"patch change, reading held back: x {x:.4f} y {y:.4f} Lv {Y:.2f}")
+                continue
+            if jump or self.skipped:
+                self.acc = []            # first clean reading of a new patch: no trend yet
+            self.skipped = False
+            self.acc = (self.acc + [(now, x, y, Y)])[-2:]
+            self.fresh = True
+
+    def _predicted(self, now):
+        """The latest reading, moved along the trend of the last two to where the screen probably is now.
+        A reading is the average over its integration time, so it is already old when it arrives."""
+        t1, x1, y1, Y1 = self.acc[-1]
+        if self.lead <= 0 or len(self.acc) < 2:
+            return from_xyY(x1, y1, Y1)
+        t0, x0, y0, Y0 = self.acc[0]
+        k = min(2.0, (now - t1 + self.lead) / max(0.3, t1 - t0))
+        return from_xyY(x1 + k * (x1 - x0), y1 + k * (y1 - y0), max(0.0, Y1 + k * (Y1 - Y0)))
 
     def run(self, stop_check, always_stream=False, repeat=0.5):
-        """Send each fresh reading while in remote mode, and repeat the latest one every `repeat` seconds
-        in between (a real CA-100 sends several readings a second; the BVM gives up after about 2 s of
-        silence). stop_check() -> True ends."""
+        """Send a line for each fresh reading while in remote mode and every `repeat` seconds in between
+        (the BVM gives up after about 1.2 s of silence; a real CA-100 sends several readings a second).
+        stop_check() -> True ends."""
         self.running = True
         self.last_time, self.fresh, self.readings = 0.0, False, 0
+        self.acc, self.skipped = [], False
         threads = [threading.Thread(target=self._reader, daemon=True),
                    threading.Thread(target=self._meter_loop, daemon=True)]
         for t in threads:
             t.start()
-        self._log("--", "CA-100 emulator running: 7E2, waiting for the BVM (F1 = remote on)")
+        self._log("--", f"CA-100 emulator running: 7E2, {self.digits}-digit x/y, lead {self.lead} s, "
+                        "waiting for the BVM (F1 = remote on)")
         last_send, last_note = 0.0, 0.0
         try:
             while not stop_check():
                 time.sleep(0.02)
                 now = time.time()
-                if self.last is None:
+                if not self.acc:
                     continue
                 if (self.remote or always_stream) and not self.hold:
                     if self.fresh or now - last_send >= repeat:
-                        age = now - self.last_time
-                        tag = "" if self.fresh else f"   (repeat, reading is {age:.1f} s old)"
+                        t1, x1, y1, Y1 = self.acc[-1]
+                        tag = f"   (measured x {x1:.4f} y {y1:.4f} Lv {Y1:.2f}" + \
+                              (")" if self.fresh else f", {now - t1:.1f} s ago)")
                         self.fresh = False
-                        self.send(fmt_measurement(self.last, self.mode, self.prefix), note=tag)
+                        self.send(fmt_measurement(self._predicted(now), self.mode, self.prefix, self.digits), note=tag)
                         last_send = time.time()
                 elif self.fresh and now - last_note >= 5:
                     self.fresh, last_note = False, now
-                    XYZ = self.last
-                    s = sum(XYZ) or 1
-                    self.echo(f"  (reading x {XYZ[0] / s:.3f} y {XYZ[1] / s:.3f} Lv {XYZ[1]:.2f} - "
+                    t1, x1, y1, Y1 = self.acc[-1]
+                    self.echo(f"  (reading x {x1:.4f} y {y1:.4f} Lv {Y1:.2f} - "
                               f"{'hold' if self.hold else 'not sent: BVM has not sent F1 yet'})")
         finally:
             self.running = False
