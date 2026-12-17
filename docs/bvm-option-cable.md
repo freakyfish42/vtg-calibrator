@@ -142,25 +142,50 @@ on your set: swap DB9 pins 2 and 3.
      probe menu and Settings -> `probe_baud`.
    - Commands received but the BVM says probe error: send the log to Claude.
 
+## Running the BVM's auto white balance (confirmed December 2026)
+
+This completed with "PROCEDURE COMPLETE" on a BVM-D14H5J, with a ColorMunki Display as the probe.
+
+1. Feed the BVM a synced signal on the selected input (it only needs sync; without it: SIGNAL UNSTABLE).
+   Let the set warm up for 20 to 30 minutes and darken the room.
+2. Meter on the centre of the screen, lens flat on the glass, diffuser swung away. Close HCFR and any
+   other program that uses the meter.
+3. BVM: MENU > COLOR TEMP ADJ > PROBE. PROBE = CA-100, X .313, Y .329, HIGH LIGHT 80, LOW LIGHT 0.1.
+4. PC: `python bvm_probe.py COM3 --ccss <Argyll>\ref\CRT.ccss --log probe.txt`, then press START on the BVM.
+5. The BVM shows a box in the middle and alternates between a dark and a white patch for one to six
+   minutes. It saves by itself at the end; there is no confirm step.
+
+What we learned the hard way:
+
+- **Reply format** is exactly the Minolta manual's: `P1 313;329;80.0` CR (prefix, three digits). Without
+  the prefix the BVM misreads the numbers and drives red (3 digits) or blue (4 digits) to REGISTER LIMIT.
+- **Protocol:** 9600 7E2. The BVM sends CR, then `F1&M0&H0`, ends with `F0`. It gives up with CONNECT
+  ERROR about 1.1 s after the last line, so a line must go out at least every 0.7 s (repeats of the last
+  reading are fine). It drops CTS for a few seconds now and then; that is harmless.
+- **LOW LIGHT must match the set.** The BVM's own low patch sits at about 0.1 cd/m2. With LOW LIGHT at
+  2.7 (Sony's default), 2.4, 0.5 or even 0.2 the BVM pushes that patch brighter, runs out of range and
+  stops with REGISTER LIMIT, usually after turning the patch green. 0.1 works.
+- **Targets off D65 do not fit.** X .301 / Y .311 and X .307 / Y .320 both ended in REGISTER LIMIT.
+- **The meter must be accurate in the dark.** spotread's fast mode (-Y A) and short frequency counts read
+  dim patches green, and the BVM then chases a colour error that is not there. i1d3fast.CRTDev uses
+  frame-locked counts on bright patches and period measurement on dim ones (checked against adaptive
+  spotread at 2.1, 0.43 and 0.13 cd/m2). One reading takes about 1 s bright and 3 to 5 s dark.
+- **Error messages:** CONNECT ERROR = no line in time. ANALYZER ERROR = readings it does not believe
+  (zeros, noise). REGISTER LIMIT / ERROR AUTO WB = a gain or bias register ran out. Failed runs are not
+  saved.
+- **Internal patch versus external signal.** On this set a signal on the RGB input does not show the
+  same colour as the BVM's internal test patch: after a successful run (internal white x .313 y .329 at
+  80) the Extron's 100 % white read x .326 y .347 at 85 (same for a window pattern, same with R and B
+  swapped), and its 5 % field read x .301 y .305. So the auto white balance alone does not give a D65
+  grey scale for external sources here. A meter-guided manual adjustment on external fields (GAIN on
+  100 % white, BIAS on 20 %) brought the external white to x .3145 y .332. Why the two differ is open.
+
 ## Unknowns
 
-These could not be confirmed from the public documents and are worth checking
-on the set:
-
-1. **Voltage levels.** Confirmed RS-232 on a BVM-D14H5J: TXD (pin 6) -8 V idle,
-   RTS (pin 3) 8 V, RXD (pin 8) 0 V.
-2. **Which side the signal names describe.** Confirmed: they are the BVM's own
-   signals, so the table above is right.
-3. **The BKM-11R also uses this port** (reported as RS-422, 5 V powered). Pins
-   1, 2 and 5 may carry those signals. They are left unconnected here, so the
-   cable is safe, but do not plug this cable in while the BVM is set up for a
-   BKM-11R.
-4. **The BVM's exact CA-100 protocol** is partly confirmed on a real set: it sends
-   `F1&M0&H0`, wants a reading within 2 s, rejects readings that start with "P1 "
-   and accepts plain `xxx;yyy;Lv`. How it steps from HIGH LIGHT to LOW LIGHT is
-   still being worked out.
-5. **J (Japanese) model menus** may label the probe options differently from the
-   English manual.
+- Why the internal patches and an external RGB signal differ (see above).
+- Whether the BVM can be started from the PC. Not over this cable: the probe only answers. It would need
+  the RS-485 SERIAL REMOTE port and Sony's remote protocol.
+- The other PROBE settings (one sends `IDR`, one sends `S`, one talks at 4800 baud) are not emulated.
 
 ## Sources
 

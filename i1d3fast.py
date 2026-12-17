@@ -325,6 +325,40 @@ class I1D3:
         self.dev.close()
 
 
+class CRTDev(I1D3):
+    """Measurement for a CRT (the variant that completed the BVM-D14H5J auto white balance).
+    Bright patches: a frequency count over a whole number of frames (6 frames = 0.1001 s at 59.94 Hz),
+    so the CRT's light pulses are never cut at a random phase (a plain 0.2 s count jumped by 20 %).
+    Dim patches (any channel under MIN_EDGES edges in that count): period mode sized from the last
+    level so every channel times about PERIOD_T seconds and at least 2 edge pairs. Checked against
+    spotread on 2.1, 0.43 and 0.13 cd/m2 fields: within 0.002 in x, y. Do not replace the period mode
+    by 1 s counts on very dark patches: those read green and made the BVM run to REGISTER LIMIT."""
+    FRAME = 1 / 59.94
+    COUNT_T = 6 * FRAME
+    MIN_EDGES = 50
+    PERIOD_T = 1.0               # below about 1 cd/m2
+    PERIOD_T_BRIGHT = 0.5        # weakest channel at 12 Hz or more (about 1 cd/m2 and up)
+    MIN_PERIOD_EDGES = 4
+
+    def measure(self, inttime=None):
+        last = getattr(self, "_last_hz", None)
+        if last is None or np.min(2 * last * self.COUNT_T) >= self.MIN_EDGES:
+            hz = self.freq(self.COUNT_T)
+            if np.min(2 * hz * self.COUNT_T) >= self.MIN_EDGES:
+                self._last_hz = hz
+                return hz
+            last = hz
+        T = self.PERIOD_T_BRIGHT if np.min(last) >= 12 else self.PERIOD_T
+        edges = [max(self.MIN_PERIOD_EDGES, 2 * round(max(h, 0.25) * T)) for h in last]
+        hz = self.period(edges, 7, timeout=T * 4 + 20)
+        if np.min(2 * hz * self.COUNT_T) >= self.MIN_EDGES:
+            # bright enough for a count on every channel: the patch changed during the period
+            # measurement (sized for the dark patch, it gives nonsense then), so measure again
+            hz = self.freq(self.COUNT_T)
+        self._last_hz = hz
+        return hz
+
+
 # ---------------------------------------------------------------- calibration (sensor Hz -> XYZ cd/m2)
 # CIE 1931 2-degree colour matching functions, 380-730 nm at 5 nm (CIE_xyz_1931_2deg.csv), interpolated to 1 nm
 _CMF5 = np.array([
@@ -389,13 +423,14 @@ class FastMeter:
     `matrix`: optional 3x3 correction applied after (same meaning as vtgcal's Meter.matrix).
     `inttime`: seconds of light per reading; dim patches switch to period measurement automatically."""
 
-    def __init__(self, inttime=0.2, ccss=None, matrix=None):
+    def __init__(self, inttime=0.2, ccss=None, matrix=None, crt=False):
         self.inttime, self.ccss, self.matrix = inttime, ccss, matrix
+        self.crt = crt              # True: frame-locked CRTDev measurement (use this on the BVM)
         self.dev, self._cal_for = None, ()
 
     def _open(self):
         if self.dev is None:
-            self.dev = I1D3()
+            self.dev = CRTDev() if self.crt else I1D3()
             if self.dev.diffuser_on():
                 self.close()
                 raise RuntimeError("swing the white diffuser off the meter's lens")
@@ -427,8 +462,9 @@ if __name__ == "__main__":
     ap.add_argument("-t", type=float, default=0.2, help="integration time in seconds (default 0.2)")
     ap.add_argument("-n", type=int, default=5, help="number of readings")
     ap.add_argument("-X", help="ArgyllCMS .ccss correction file")
+    ap.add_argument("--crt", action="store_true", help="frame-locked measurement for a CRT")
     a = ap.parse_args()
-    m = FastMeter(a.t, a.X)
+    m = FastMeter(a.t, a.X, crt=a.crt)
     try:
         for _ in range(a.n):
             t0 = time.time()

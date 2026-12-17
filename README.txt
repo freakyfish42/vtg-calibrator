@@ -65,6 +65,8 @@ MORE TOOLS (menu)
                      OPTION connector. Wiring, parts and tests before plugging in:
                      docs/bvm-option-cable.md (leave pin 7 +5 V unconnected). Every byte the BVM sends is logged to
                      probe-log-*.txt - send that file to Claude if it doesn't work.
+                     Confirmed on a BVM-D14H5J: run "python bvm_probe.py COM3 --ccss ...\CRT.ccss"
+                     (direct USB meter driver, Windows) with LOW LIGHT 0.1 - see the guide.
   HTML report      - every Full report also saves an .html with charts and opens it.
 
 CRT ACCURACY

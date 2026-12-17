@@ -14,6 +14,7 @@ Protocol (from the Konica Minolta CA-100Plus manual, "CA-100 compatible" mode):
     to REGISTER LIMIT.
 """
 import math
+import queue
 import threading
 import time
 from datetime import datetime
@@ -69,7 +70,7 @@ def from_xyY(x, y, Y):
 
 class CA100Emulator:
     def __init__(self, port, meter, baud=9600, prefix=True, log_path=None, echo=print, demo_serial=None,
-                 digits=3, lead=0.75, holdback=False, dark_mean=1):
+                 digits=3, lead=0.0, holdback=False, dark_mean=1):
         if demo_serial is not None:
             self.ser = demo_serial
         else:
@@ -93,15 +94,31 @@ class CA100Emulator:
         self.cts_seen = False
         self.running = False
         self.lock = threading.Lock()
+        self._logq = None
+        self.last_tx, self.last_text = 0.0, None
         self.stats = {"rx": 0, "tx": 0, "unknown": 0}
 
     # ------------------------------------------------------------- logging
     def _log(self, kind, text):
-        line = f"{datetime.now():%H:%M:%S.%f}"[:-3] + f"  {kind:3s} {text}"
-        if self.log:
-            self.log.write(line + "\n")
-            self.log.flush()
-        self.echo("  " + line)
+        # written by a separate thread: a slow disk or console must never sit between two serial lines
+        # (a 1 s stall there once made the BVM give up with CONNECT ERROR)
+        if self._logq is None:
+            self._logq = queue.Queue()
+            threading.Thread(target=self._log_writer, daemon=True).start()
+        self._logq.put((datetime.now(), kind, text))
+
+    def _log_writer(self):
+        while True:
+            ts, kind, text = self._logq.get()
+            line = f"{ts:%H:%M:%S.%f}"[:-3] + f"  {kind:3s} {text}"
+            try:
+                if self.log:
+                    self.log.write(line + "\n")
+                    self.log.flush()
+                self.echo("  " + line)
+            except Exception:
+                pass
+            self._logq.task_done()
 
     # ------------------------------------------------------------- output
     def _cts(self):
@@ -113,6 +130,7 @@ class CA100Emulator:
         return c
 
     def send(self, text, note=""):
+        self.last_text = text       # the watchdog must never repeat an older value than the one going out
         # the real instrument only talks while the host holds CTS; if CTS was never seen high
         # (cable without the RTS wire), send anyway
         deadline = time.time() + 0.5
@@ -123,8 +141,25 @@ class CA100Emulator:
             return
         with self.lock:
             self.ser.write((text + "\r").encode("ascii"))
+        self.last_tx = time.time()
         self.stats["tx"] += 1
         self._log("TX", text + note)
+
+    def _watchdog(self, limit):
+        """Keep-alive that does not depend on the main loop: the BVM gives up (CONNECT ERROR) about 1.1 s
+        after the last line. If none went out for `limit` seconds in remote mode, send the last line again
+        at once, without waiting for CTS (the BVM drops CTS for seconds at a time and tolerates that)."""
+        while self.running:
+            time.sleep(0.02)
+            if not self.remote or self.hold or not self.last_text:
+                continue
+            gap = time.time() - self.last_tx
+            if gap >= limit:
+                with self.lock:
+                    self.ser.write((self.last_text + "\r").encode("ascii"))
+                self.last_tx = time.time()
+                self.stats["tx"] += 1
+                self._log("TX", self.last_text + f"   (watchdog: silent for {gap:.2f} s)")
 
     def status_string(self):
         mode = {0: "MODE:xyY     ", 1: "MODE:TduvY   "}.get(self.mode, "MODE:xyY     ")
@@ -264,15 +299,16 @@ class CA100Emulator:
         return from_xyY(x1 + lim(k * (x1 - x0), 0.01), y1 + lim(k * (y1 - y0), 0.01),
                         Y1 + lim(k * (Y1 - Y0), 0.2 * Y1))
 
-    def run(self, stop_check, always_stream=False, repeat=0.5):
+    def run(self, stop_check, always_stream=False, repeat=0.7):
         """Send a line for each fresh reading while in remote mode and every `repeat` seconds in between
-        (the BVM gives up after about 1.2 s of silence; a real CA-100 sends several readings a second).
+        (the BVM gives up about 1.1 s after the last line; a real CA-100 sends several readings a second).
         stop_check() -> True ends."""
         self.running = True
         self.last_time, self.fresh, self.readings = 0.0, False, 0
         self.acc, self.hist, self.skipped = [], [], False
         threads = [threading.Thread(target=self._reader, daemon=True),
-                   threading.Thread(target=self._meter_loop, daemon=True)]
+                   threading.Thread(target=self._meter_loop, daemon=True),
+                   threading.Thread(target=self._watchdog, args=(repeat + 0.05,), daemon=True)]
         for t in threads:
             t.start()
         self._log("--", f"CA-100 emulator running: 7E2, {self.digits}-digit x/y, lead {self.lead} s, "
@@ -301,5 +337,7 @@ class CA100Emulator:
             self.running = False
             for t in threads:
                 t.join(timeout=1)
+            if self._logq is not None:
+                self._logq.join()
             if self.log:
                 self.log.close()
