@@ -62,9 +62,11 @@ MORE TOOLS (menu)
   BVM probe mode   - EXPERIMENTAL. The laptop pretends to be a Minolta CA-100 probe
                      so a Sony BVM-D runs its own automatic white balance with the
                      ColorMunki. Needs a USB-serial adapter wired to the BVM's
-                     OPTION connector (pinout shown in the program; leave pin 7
-                     +5 V unconnected). Every byte the BVM sends is logged to
+                     OPTION connector. Wiring, parts and tests before plugging in:
+                     docs/bvm-option-cable.md (leave pin 7 +5 V unconnected). Every byte the BVM sends is logged to
                      probe-log-*.txt - send that file to Claude if it doesn't work.
+                     Confirmed on a BVM-D14H5J: run "python bvm_probe.py COM3 --ccss ...\CRT.ccss"
+                     (direct USB meter driver, Windows) with LOW LIGHT 0.1 - see the guide.
   HTML report      - every Full report also saves an .html with charts and opens it.
 
 CRT ACCURACY
